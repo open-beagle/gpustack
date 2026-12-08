@@ -23,7 +23,7 @@ jobs:
     timeout-minutes: 360
     permissions:
       contents: read
-      packages: read
+      packages: write
     steps:
       - name: 释放临时 Runner 磁盘
         run: |
@@ -71,8 +71,8 @@ jobs:
           push: true
           provenance: false
           tags: ${{ env.WINDSTACK_IMAGE }}:${{ env.VERSION }}-corex
-          cache-from: type=registry,ref=${{ env.WINDSTACK_IMAGE }}:buildcache-corex-app
-          cache-to: type=registry,ref=${{ env.WINDSTACK_IMAGE }}:buildcache-corex-app,mode=max
+          cache-from: type=registry,ref=${{ env.RUNTIME_IMG }}:buildcache-corex-app
+          cache-to: type=registry,ref=${{ env.RUNTIME_IMG }}:buildcache-corex-app,mode=max
           build-args: |
             BASE=${{ env.RUNTIME_IMG }}:${{ env.RUNTIME_TAG }}
             VERSION=${{ env.VERSION }}-corex
