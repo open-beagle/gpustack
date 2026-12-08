@@ -12,6 +12,7 @@ import time
 from typing import Optional, Dict, Union
 import zipfile
 import requests
+from packaging.version import Version
 
 from gpustack.schemas.models import BackendEnum
 from gpustack.utils.command import get_versioned_command
@@ -338,6 +339,10 @@ class ToolsManager:
         self._download_llama_box(version, target_dir, file_name, disabled_dynamic_link)
 
     def install_versioned_vllm_with_deps(self, version: str):
+        if self._device == platform.DeviceTypeEnum.COREX.value:
+            self._link_corex_vendor_vllm(version)
+            return
+
         system = platform.system()
         arch = platform.arch()
         device = platform.device()
@@ -363,6 +368,11 @@ class ToolsManager:
         self.install_versioned_package_by_pipx("vllm", version, *install_args)
 
     def install_versioned_vllm_omni_with_deps(self, version: str):
+        if self._device == platform.DeviceTypeEnum.COREX.value:
+            raise RuntimeError(
+                "CoreX 尚无 vllm-omni 支持证据，禁止自动安装版本化 vllm-omni。"
+            )
+
         # Get custom dependencies from dependency manager
         install_args = (
             self._dependency_manager.get_pipx_install_args()
@@ -370,6 +380,77 @@ class ToolsManager:
             else []
         )
         self.install_versioned_package_by_pipx("vllm-omni", version, *install_args)
+
+    def _link_corex_vendor_vllm(self, version: str):
+        vendor_python = os.getenv(
+            "GPUSTACK_COREX_VENDOR_PYTHON", "/usr/local/bin/python3"
+        )
+        try:
+            result = subprocess.run(
+                [
+                    vendor_python,
+                    "-I",
+                    "-c",
+                    "import importlib.metadata, json, sysconfig; "
+                    "print(json.dumps({'version': importlib.metadata.version('vllm'), "
+                    "'cli': sysconfig.get_path('scripts') + '/vllm'}))",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=30,
+            )
+            metadata = json.loads(result.stdout)
+            vendor_version = metadata["version"]
+            vendor_cli = Path(metadata["cli"])
+            requested = Version(version)
+            installed = Version(vendor_version)
+            matches = requested == installed or (
+                not requested.is_prerelease
+                and not requested.is_postrelease
+                and requested.local is None
+                and requested == Version(installed.public)
+            )
+        except (
+            OSError,
+            subprocess.SubprocessError,
+            ValueError,
+            KeyError,
+            TypeError,
+        ) as exc:
+            raise RuntimeError(
+                f"无法通过厂商 Python {vendor_python} 读取 CoreX vLLM 元数据或解析版本；"
+                "禁止自动安装。请检查 GPUSTACK_COREX_VENDOR_PYTHON 和请求版本。"
+            ) from exc
+
+        if not matches:
+            raise RuntimeError(
+                f"CoreX 请求的 vLLM 版本 {version} 与厂商版本 {vendor_version} 不匹配，"
+                "禁止自动安装；请使用厂商基础版本。"
+            )
+        if (
+            not vendor_cli.is_absolute()
+            or not vendor_cli.is_file()
+            or not os.access(vendor_cli, os.X_OK)
+        ):
+            raise RuntimeError(
+                f"CoreX 厂商 vLLM CLI 不存在或不可执行：{vendor_cli}；禁止自动安装。"
+            )
+        if not self._bin_dir:
+            raise RuntimeError("CoreX 版本化 vLLM 需要设置 bin_dir。")
+
+        target = Path(self._bin_dir) / get_versioned_command("vllm", version)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.is_symlink():
+            if target.resolve() == vendor_cli.resolve():
+                return
+            target.unlink()
+        elif target.exists():
+            raise RuntimeError(
+                f"CoreX 版本化命令已存在且不是软链：{target}；请检查现有命令。"
+            )
+        # 直接链接厂商 CLI，保留其 shebang 和厂商 Python 运行环境。
+        target.symlink_to(vendor_cli)
 
     def install_versioned_vox_box_with_deps(self, version: str):
         # Get custom dependencies from dependency manager
