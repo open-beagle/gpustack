@@ -50,9 +50,7 @@ def resolve_model_preheat_revision(
             if not isinstance(digest, str) or not _OLLAMA_DIGEST.fullmatch(digest):
                 raise ValueError("invalid_ollama_digest")
             return digest.lower()
-        if isinstance(requested_revision, str) and _COMMIT_SHA.fullmatch(
-            requested_revision
-        ):
+        if is_modelscope_commit_revision(requested_revision):
             return requested_revision.lower()
         if normalized_source == "huggingface":
             resolved = (
@@ -137,6 +135,10 @@ def is_modelscope_filelist_revision(revision: object) -> bool:
             for char in revision[len(MODELSCOPE_FILELIST_REVISION_PREFIX) :]
         )
     )
+
+
+def is_modelscope_commit_revision(revision: object) -> bool:
+    return isinstance(revision, str) and bool(_COMMIT_SHA.fullmatch(revision))
 
 
 def modelscope_upstream_revision(

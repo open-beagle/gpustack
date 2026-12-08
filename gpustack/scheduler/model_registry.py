@@ -201,6 +201,7 @@ _MULTIMODAL_MODELS = [
     "QwenVLForConditionalGeneration",
     "Qwen2VLForConditionalGeneration",
     "Qwen2_5_VLForConditionalGeneration",
+    "Qwen3_5ForConditionalGeneration",
     "Qwen2AudioForConditionalGeneration",
     "Qwen2_5OmniModel",
     "Qwen2_5OmniForConditionalGeneration",

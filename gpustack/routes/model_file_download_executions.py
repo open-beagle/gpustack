@@ -604,7 +604,15 @@ async def fail_model_file_download_execution(
         )
     if execution.state == ModelFileDownloadExecutionStateEnum.ERROR:
         return {"state": execution.state}
-    if execution.state != ModelFileDownloadExecutionStateEnum.RUNNING:
+    # revision 在领取事务进入 running 前解析，解析失败仍需能够记录终态。
+    revision_claim_failed = (
+        execution.state == ModelFileDownloadExecutionStateEnum.PENDING
+        and failure.error_code == "revision_resolution_unavailable"
+    )
+    if (
+        execution.state != ModelFileDownloadExecutionStateEnum.RUNNING
+        and not revision_claim_failed
+    ):
         raise HTTPException(409, "execution_not_running", "execution_not_running")
     allowed = {
         "model_artifact_not_found",

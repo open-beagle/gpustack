@@ -5,6 +5,7 @@ import os
 import re
 import fnmatch
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 from filelock import SoftFileLock
 from minio.error import S3Error
 import requests
@@ -17,6 +18,7 @@ from tqdm.contrib.concurrent import thread_map
 from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 from modelscope.hub.api import HubApi
 from modelscope_hub.api import HubApi as ModelScopeHubApi
+from modelscope_hub.errors import NotExistError as ModelScopeHubNotExistError
 from modelscope.hub.snapshot_download import (
     snapshot_download as modelscope_snapshot_download,
 )
@@ -54,6 +56,7 @@ from gpustack.worker.model_preheat.s3_client import (
     ModelPreheatS3ManifestError,
 )
 from gpustack.server.model_preheat_revision import (
+    is_modelscope_commit_revision,
     is_modelscope_git_metadata_path,
     is_modelscope_filelist_revision,
     modelscope_file_selected,
@@ -497,7 +500,7 @@ def download_resolved_revision_to_staging(
             patterns, ignored_patterns
         )
         if cancel_check is None and progress_callback is None:
-            modelscope_snapshot_download(
+            _download_modelscope_snapshot(
                 model_id=model_id,
                 revision=revision,
                 local_dir=str(destination),
@@ -513,8 +516,8 @@ def download_resolved_revision_to_staging(
                 ignored_patterns,
             )
             return str(destination)
-        files = sorted(
-            (path, int(size or 0))
+        file_info = {
+            path: item
             for item in ModelScopeHubApi().list_repo_files(
                 model_id,
                 "model",
@@ -525,6 +528,10 @@ def download_resolved_revision_to_staging(
             if _modelscope_preheat_download_selected(
                 path, row_type, patterns, ignored_patterns
             )
+        }
+        files = sorted(
+            (path, int(_modelscope_preheat_file_info(item)[2] or 0))
+            for path, item in file_info.items()
         )
         _download_preheat_files(
             files,
@@ -533,6 +540,7 @@ def download_resolved_revision_to_staging(
                 path,
                 revision,
                 destination,
+                file_info=file_info[path],
             ),
             cancel_check,
             progress_callback,
@@ -620,19 +628,91 @@ def _preheat_file_selected(path, patterns, ignored_patterns):
     return included and not excluded
 
 
-def _download_modelscope_preheat_file(model_id, path, revision, destination):
+def _download_modelscope_preheat_file(
+    model_id, path, revision, destination, *, file_info=None
+):
     try:
+        if is_modelscope_commit_revision(revision):
+            return _download_modelscope_commit_file(
+                ModelScopeHubApi(), model_id, path, revision, destination, file_info
+            )
         return model_file_download(
             model_id=model_id,
             file_path=path,
             revision=revision,
             local_dir=str(destination),
         )
-    except ModelScopeNotExistError:
+    except (ModelScopeNotExistError, ModelScopeHubNotExistError):
         if is_modelscope_git_metadata_path(path):
             logger.info("Skip missing ModelScope git metadata file: %s", path)
             return False
         raise
+
+
+def _download_modelscope_commit_file(
+    api, model_id, path, revision, destination, file_info, *, cache_dir=None
+):
+    digest = (
+        file_info.get("Sha256") or file_info.get("blob_id")
+        if isinstance(file_info, dict)
+        else getattr(file_info, "blob_id", None)
+    )
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+        digest = None
+    return str(
+        api.download_file(
+            model_id,
+            "model",
+            path,
+            revision=revision,
+            local_dir=str(destination),
+            cache_dir=cache_dir,
+            expected_sha256=digest,
+            # 没有 SHA256 时不能直接复用 local_dir 中其他 revision 的同名文件。
+            force=digest is None,
+        )
+    )
+
+
+def _download_modelscope_snapshot(**kwargs):
+    # 旧 SDK 只接受分支或标签名，会在请求前错误拒绝服务端支持的 commit SHA。
+    if not is_modelscope_commit_revision(kwargs.get("revision")):
+        return modelscope_snapshot_download(**kwargs)
+    api = ModelScopeHubApi()
+    files = api.list_repo_files(
+        kwargs["model_id"], "model", revision=kwargs["revision"], recursive=True
+    )
+    selected = [
+        item
+        for item in files
+        for path, row_type, _ in [_modelscope_preheat_file_info(item)]
+        if _modelscope_preheat_download_selected(
+            path,
+            row_type,
+            kwargs.get("allow_patterns") or (),
+            kwargs.get("ignore_patterns") or (),
+        )
+    ]
+
+    def download_file(item):
+        path, _, _ = _modelscope_preheat_file_info(item)
+        # download_repo 只记录单文件错误，不能据此将不完整快照报告为成功。
+        return _download_modelscope_commit_file(
+            api,
+            kwargs["model_id"],
+            path,
+            kwargs["revision"],
+            kwargs["local_dir"],
+            item,
+            cache_dir=kwargs.get("cache_dir"),
+        )
+
+    # 只保留 SDK 的字节进度，避免额外的文件计数进度被任务当作已下载字节。
+    with ThreadPoolExecutor(
+        max_workers=kwargs.get("max_workers") or ModelScopeDownloader._max_workers
+    ) as pool:
+        list(pool.map(download_file, selected))
+    return str(kwargs["local_dir"])
 
 
 def _download_preheat_files(files, download_file, cancel_check, progress_callback):
@@ -1411,7 +1491,7 @@ class ModelScopeDownloader:
         last_error = None
         for attempt in range(cls._download_retries + 1):
             try:
-                return modelscope_snapshot_download(**kwargs)
+                return _download_modelscope_snapshot(**kwargs)
             except Exception as e:
                 last_error = e
                 if attempt >= cls._download_retries:

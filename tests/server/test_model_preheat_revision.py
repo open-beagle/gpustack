@@ -39,6 +39,30 @@ def test_modelscope_revision_uses_commit_when_sdk_proves_it():
     assert resolved == "c" * 40
 
 
+def test_modelscope_default_branch_preserves_proven_commit_sha():
+    commit = "6e218df9c23850fe143662112737b1fcb62ee880"
+
+    class FakeHubApi:
+        def get_valid_revision_detail(self, model_id, revision=None):
+            assert (model_id, revision) == ("Qwen/Qwen3.8-27B", None)
+            return {"Revision": "master", "Sha": commit}
+
+    class ForbiddenFileApi:
+        def __init__(self):
+            raise AssertionError("已有可靠 commit，不应降级为 master 文件指纹")
+
+    assert (
+        resolve_model_preheat_revision(
+            "modelscope",
+            "Qwen/Qwen3.8-27B",
+            None,
+            modelscope_api_factory=FakeHubApi,
+            modelscope_file_api_factory=ForbiddenFileApi,
+        )
+        == commit
+    )
+
+
 def test_explicit_commit_revision_does_not_access_hub():
     class ForbiddenApi:
         def __init__(self, *args, **kwargs):

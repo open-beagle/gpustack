@@ -23,7 +23,8 @@ logger = logging.getLogger(__name__)
 LIST_REPO_CACHE_DIR = "repo-skeleton"
 
 MODELSCOPE_CONFIG_ALLOW_FILE_PATTERN = [
-    '*.json',
+    'config*.json',
+    'configuration.json',
     '*.py',
 ]
 
@@ -335,24 +336,28 @@ def get_pretrained_config(model: Model, **kwargs):
             cache_dir=os.path.join(global_config.cache_dir, "huggingface"),
         )
     elif model.source == SourceEnum.MODEL_SCOPE:
-        from modelscope import AutoConfig
+        from modelscope.hub.snapshot_download import snapshot_download
+        from transformers import AutoConfig
 
         model_scope_cache_dir = os.path.join(global_config.cache_dir, "model_scope")
         repo_cache_dir = os.path.join(
             model_scope_cache_dir, *model.model_scope_model_id.split('/')
         )
-        local_files_only = False
-        pretrained_model_name_or_path = model.model_scope_model_id
-        if os.path.exists(repo_cache_dir):
-            local_files_only = True
-            pretrained_model_name_or_path = repo_cache_dir
         with get_model_lock(model.model_scope_model_id):
+            # 下载中创建的空目录不能当作完整配置；只获取评估所需文件。
+            if os.path.isfile(os.path.join(repo_cache_dir, "config.json")):
+                config_dir = repo_cache_dir
+            else:
+                # ModelScope AutoConfig 包装层不会转发 cache_dir，显式下载后本地解析。
+                config_dir = snapshot_download(
+                    model.model_scope_model_id,
+                    allow_file_pattern=MODELSCOPE_CONFIG_ALLOW_FILE_PATTERN,
+                    cache_dir=model_scope_cache_dir,
+                )
             pretrained_config = AutoConfig.from_pretrained(
-                pretrained_model_name_or_path,
+                config_dir,
                 trust_remote_code=trust_remote_code,
-                allow_file_pattern=MODELSCOPE_CONFIG_ALLOW_FILE_PATTERN,
-                cache_dir=model_scope_cache_dir,
-                local_files_only=local_files_only,
+                local_files_only=True,
             )
     elif model.source == SourceEnum.LOCAL_PATH:
         if not os.path.exists(model.local_path):

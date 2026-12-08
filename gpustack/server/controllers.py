@@ -124,7 +124,8 @@ class ModelInstanceController:
         model_instance_name = safe_event_attr(model_instance, "name")
         model_instance_id = event_model_id(model_instance)
         try:
-            async with AsyncSession(self._engine) as session:
+            # 创建文件和同步状态均会提交；异步控制器后续仍需读取关联对象。
+            async with AsyncSession(self._engine, expire_on_commit=False) as session:
                 if event.type == EventType.DELETED:
                     model = await Model.one_by_id(session, model_instance.model_id)
                     if not model:
@@ -726,7 +727,7 @@ class ModelFileController:
 
         file: ModelFile = event.data
         try:
-            async with AsyncSession(self._engine) as session:
+            async with AsyncSession(self._engine, expire_on_commit=False) as session:
                 file = await ModelFile.one_by_id(session, file.id)
                 if not file:
                     # In case the file is deleted
@@ -737,7 +738,9 @@ class ModelFileController:
                 )
 
             for instance_id in instance_ids:
-                async with AsyncSession(self._engine) as session:
+                async with AsyncSession(
+                    self._engine, expire_on_commit=False
+                ) as session:
                     current_file = await ModelFile.one_by_id(session, file.id)
                     instance = await ModelInstance.one_by_id(session, instance_id)
                     if not current_file or not instance:
@@ -793,7 +796,7 @@ async def sync_main_model_file_state(
     ):
         # Download started
         instance.state = ModelInstanceStateEnum.DOWNLOADING
-        instance.download_progress = 0
+        instance.download_progress = file.download_progress or 0
         instance.state_message = ""
         need_update = True
     elif (
@@ -821,6 +824,7 @@ async def sync_main_model_file_state(
         # Download failed
         instance.state = ModelInstanceStateEnum.ERROR
         instance.state_message = file.state_message
+        instance.download_progress = file.download_progress
         need_update = True
 
     if need_update:
@@ -868,6 +872,7 @@ async def sync_distributed_model_file_state(  # noqa: C901
                     instance.state_message = ""
                 need_update = True
             elif file.state == ModelFileStateEnum.ERROR:
+                item.download_progress = file.download_progress
                 instance.state = ModelInstanceStateEnum.ERROR
                 instance.state_message = file.state_message
                 need_update = True

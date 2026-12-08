@@ -62,6 +62,65 @@ from gpustack.server.model_preheat_worker_identity import (
 SHA = "a" * 40
 
 
+def test_revision_claim_failure_can_be_reported_before_execution_runs(tmp_path):
+    app, engine, key = _app(tmp_path)
+    _, model_file_id, execution_id = asyncio.run(_seed(engine, key, with_profile=False))
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("revision resolution failed")
+
+    app.state.model_file_download_revision_resolver = unavailable
+    client = TestClient(app)
+    claimed = client.post(f"/v1/model-files/{model_file_id}/download-executions/claim")
+    assert claimed.status_code == 503
+    for _ in range(2):
+        failed = client.post(
+            f"/v1/model-files/{model_file_id}/download-executions/fail",
+            json={"error_code": "revision_resolution_unavailable"},
+        )
+        assert failed.status_code == 200, failed.text
+
+    async def check():
+        async with AsyncSession(engine) as session:
+            execution = await session.get(ModelFileDownloadExecution, execution_id)
+            assert execution.state == ModelFileDownloadExecutionStateEnum.ERROR
+            assert execution.error_code == "revision_resolution_unavailable"
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize(
+    "state,error_code",
+    [
+        (ModelFileDownloadExecutionStateEnum.PENDING, "worker_execution_failed"),
+        (ModelFileDownloadExecutionStateEnum.READY, "revision_resolution_unavailable"),
+        (
+            ModelFileDownloadExecutionStateEnum.CANCELED,
+            "revision_resolution_unavailable",
+        ),
+    ],
+)
+def test_revision_failure_exception_does_not_bypass_other_state_guards(
+    tmp_path, state, error_code
+):
+    app, engine, key = _app(tmp_path)
+    _, model_file_id, execution_id = asyncio.run(_seed(engine, key, with_profile=False))
+
+    async def set_state():
+        async with AsyncSession(engine) as session:
+            execution = await session.get(ModelFileDownloadExecution, execution_id)
+            execution.state = state
+            session.add(execution)
+            await session.commit()
+
+    asyncio.run(set_state())
+    response = TestClient(app).post(
+        f"/v1/model-files/{model_file_id}/download-executions/fail",
+        json={"error_code": error_code},
+    )
+    assert response.status_code == 409
+
+
 def _app(tmp_path):
     engine = create_async_engine(
         f"sqlite+aiosqlite:///{tmp_path / 'download-executions.db'}",

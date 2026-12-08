@@ -49,9 +49,10 @@ max_concurrent_downloads = 5
 
 
 def _download_error_code(exc: Exception) -> str:
-    message = str(exc)
+    message = getattr(exc, "message", None) or str(exc)
     stable_codes = {
         "model_artifact_not_found",
+        "revision_resolution_unavailable",
         "s3_manifest_invalid",
         "s3_manifest_missing",
         "s3_authentication_failed",
@@ -445,15 +446,27 @@ class ModelFileManager:
                 model_file.id
             )
         except Exception as exc:
+            error_code = _download_error_code(exc)
+            error_message = getattr(exc, "message", None) or str(exc) or error_code
             logger.error(
                 "Failed to claim model file download execution for id %s: %s",
                 model_file.id,
                 type(exc).__name__,
             )
+            try:
+                self._clientset.model_files.fail_download_execution(
+                    model_file.id, error_code
+                )
+            except Exception as report_error:
+                logger.warning(
+                    "模型文件 %s 的领取失败确认未成功，保留原始错误：%s",
+                    model_file.id,
+                    report_error,
+                )
             self._update_model_file(
                 model_file.id,
                 state=ModelFileStateEnum.ERROR,
-                state_message="download_execution_claim_failed",
+                state_message=error_message,
             )
             return
 
@@ -482,10 +495,23 @@ class ModelFileManager:
             retry_download = False
             try:
                 result = await asyncio.wrap_future(future)
+                if (
+                    self._active_downloads.get(model_file.id) is not entry
+                    or cancel_flag.is_set()
+                ):
+                    return
                 if result.get("error_code"):
-                    self._clientset.model_files.fail_download_execution(
-                        model_file.id, result["error_code"]
-                    )
+                    try:
+                        self._clientset.model_files.fail_download_execution(
+                            model_file.id, result["error_code"]
+                        )
+                    except Exception as report_error:
+                        logger.warning(
+                            "模型文件 %s 的下载失败确认未成功，保留原始错误：%s",
+                            model_file.id,
+                            report_error,
+                        )
+                    # 子任务已保存文件错误；这里只确认执行结果，避免覆盖文件终态。
                 else:
                     acknowledged = _complete_download_execution_with_retries(
                         self._clientset,
@@ -810,16 +836,17 @@ class ModelFileDownloadTask:
             return {"error_code": "worker_execution_failed"}
         except Exception as e:
             error_code = _download_error_code(e)
+            error_message = getattr(e, "message", None) or str(e) or error_code
             self._write_to_instance_download_logs(
-                f"Download task failed: {self._model_file.readable_source} - {error_code}",
+                f"Download task failed: {self._model_file.readable_source} - {error_code}: {error_message}",
                 is_error=True,
             )
             self._update_model_file(
                 self._model_file.id,
                 state=ModelFileStateEnum.ERROR,
-                state_message=error_code,
+                state_message=error_message,
             )
-            return {"error_code": error_code}
+            return {"error_code": error_code, "error_message": error_message}
 
     def _download_model_file(self):
         self._write_to_instance_download_logs(

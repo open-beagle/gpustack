@@ -11,6 +11,8 @@ from gpustack.schemas.links import ModelInstanceModelFileLink
 from gpustack.schemas.model_files import ModelFile, ModelFileStateEnum
 from gpustack.schemas.models import (
     ComputedResourceClaim,
+    DistributedServers,
+    ModelInstanceSubordinateWorker,
     GPUSelector,
     Model,
     ModelInstance,
@@ -22,6 +24,7 @@ from gpustack.schemas.models import (
 from gpustack.schemas.workers import Worker, WorkerStateEnum
 from gpustack.server.controllers import (
     ModelInstanceController,
+    ModelFileController,
     WorkerController,
     ensure_instance_model_file,
     ensure_model_instance_file_links,
@@ -30,6 +33,8 @@ from gpustack.server.controllers import (
     get_model_files_for_instance,
     safe_event_attr,
     sync_replicas,
+    sync_main_model_file_state,
+    sync_distributed_model_file_state,
 )
 from gpustack.server.bus import Event, EventType
 from tests.fixtures.workers.fixtures import (
@@ -41,6 +46,196 @@ from tests.fixtures.workers.fixtures import (
 from unittest.mock import patch, AsyncMock
 
 from tests.utils.model import new_model, new_model_instance
+
+
+@pytest.mark.parametrize(
+    "file_state", [ModelFileStateEnum.DOWNLOADING, ModelFileStateEnum.ERROR]
+)
+def test_initializing_instance_receives_current_download_progress(file_state):
+    instance = new_model_instance(
+        2, "instance", 1, worker_id=1, state=ModelInstanceStateEnum.INITIALIZING
+    )
+    model_file = ModelFile(
+        id=24,
+        source=SourceEnum.MODEL_SCOPE,
+        worker_id=1,
+        state=file_state,
+        download_progress=37.5,
+        state_message="revision_resolution_unavailable",
+    )
+    with (
+        patch(
+            "gpustack.server.controllers.ModelInstanceService.update", new=AsyncMock()
+        ),
+        patch("gpustack.server.controllers.logger.trace", create=True),
+    ):
+        asyncio.run(sync_main_model_file_state(AsyncMock(), model_file, instance))
+    assert instance.download_progress == 37.5
+    if file_state == ModelFileStateEnum.ERROR:
+        assert instance.state == ModelInstanceStateEnum.ERROR
+        assert instance.state_message == "revision_resolution_unavailable"
+
+
+def test_subordinate_download_error_keeps_progress_and_reason():
+    instance = new_model_instance(
+        2, "instance", 1, worker_id=1, state=ModelInstanceStateEnum.DOWNLOADING
+    )
+    instance.distributed_servers = DistributedServers(
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(worker_id=3, download_progress=10)
+        ]
+    )
+    model_file = ModelFile(
+        id=24,
+        source=SourceEnum.MODEL_SCOPE,
+        worker_id=3,
+        state=ModelFileStateEnum.ERROR,
+        download_progress=37.5,
+        state_message="revision main was not found",
+    )
+    with (
+        patch("gpustack.server.controllers.logger.trace", create=True),
+        patch(
+            "gpustack.server.controllers.ModelInstanceService.update", new=AsyncMock()
+        ),
+    ):
+        asyncio.run(
+            sync_distributed_model_file_state(AsyncMock(), model_file, instance)
+        )
+    assert instance.distributed_servers.subordinate_workers[0].download_progress == 37.5
+    assert instance.state == ModelInstanceStateEnum.ERROR
+    assert instance.state_message == "revision main was not found"
+
+
+def test_instance_reconcile_creates_file_without_expired_attribute_io(tmp_path):
+    async def run():
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{tmp_path / 'instance-file.db'}"
+        )
+        async with engine.begin() as connection:
+            await connection.run_sync(SQLModel.metadata.create_all)
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            session.add(
+                Model(
+                    id=1,
+                    name="model",
+                    source=SourceEnum.LOCAL_PATH,
+                    local_path="/models/test",
+                )
+            )
+            session.add(
+                Worker(
+                    id=1,
+                    name="worker",
+                    hostname="worker",
+                    ip="127.0.0.1",
+                    port=10150,
+                    worker_uuid="worker-uuid",
+                    state=WorkerStateEnum.READY,
+                    model_storage_protocol_version=1,
+                )
+            )
+            instance = ModelInstance(
+                id=2,
+                name="instance",
+                model_id=1,
+                model_name="model",
+                worker_id=1,
+                source=SourceEnum.LOCAL_PATH,
+                local_path="/models/test",
+                state=ModelInstanceStateEnum.INITIALIZING,
+            )
+            session.add(instance)
+            await session.commit()
+        controller = ModelInstanceController.__new__(ModelInstanceController)
+        controller._engine = engine
+        controller._config = None
+        with (
+            patch("gpustack.server.controllers.logger.trace", create=True),
+            patch("gpustack.server.services.delete_cache_by_key", new=AsyncMock()),
+            patch("gpustack.server.controllers.logger.error") as errors,
+        ):
+            await controller._reconcile(Event(type=EventType.UPDATED, data=instance))
+            errors.assert_not_called()
+        async with AsyncSession(engine) as session:
+            current = await ModelInstance.one_by_id(session, 2)
+            assert current.state == ModelInstanceStateEnum.DOWNLOADING
+            assert await get_model_instance_ids_for_model_file(session, 1) == [2]
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "file_state", [ModelFileStateEnum.DOWNLOADING, ModelFileStateEnum.ERROR]
+)
+def test_file_event_updates_all_linked_instances_with_progress(tmp_path, file_state):
+    async def run():
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{tmp_path / 'file-instances.db'}"
+        )
+        async with engine.begin() as connection:
+            await connection.run_sync(SQLModel.metadata.create_all)
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            session.add(
+                Model(
+                    id=1,
+                    name="model",
+                    source=SourceEnum.LOCAL_PATH,
+                    local_path="/models/test",
+                )
+            )
+            model_file = ModelFile(
+                id=24,
+                source=SourceEnum.LOCAL_PATH,
+                worker_id=1,
+                state=file_state,
+                download_progress=37.5,
+                state_message="revision main was not found",
+            )
+            session.add(model_file)
+            for instance_id in (2, 3):
+                session.add(
+                    ModelInstance(
+                        id=instance_id,
+                        name=f"instance-{instance_id}",
+                        model_id=1,
+                        model_name="model",
+                        worker_id=1,
+                        source=SourceEnum.LOCAL_PATH,
+                        local_path="/models/test",
+                        state=ModelInstanceStateEnum.INITIALIZING,
+                    )
+                )
+                session.add(
+                    ModelInstanceModelFileLink(
+                        model_instance_id=instance_id, model_file_id=24
+                    )
+                )
+            await session.commit()
+        controller = ModelFileController.__new__(ModelFileController)
+        controller._engine = engine
+        with (
+            patch("gpustack.server.controllers.logger.trace", create=True),
+            patch("gpustack.server.services.delete_cache_by_key", new=AsyncMock()),
+            patch("gpustack.server.controllers.logger.error") as errors,
+        ):
+            await controller._reconcile(Event(type=EventType.UPDATED, data=model_file))
+            errors.assert_not_called()
+        async with AsyncSession(engine) as session:
+            for instance_id in (2, 3):
+                instance = await ModelInstance.one_by_id(session, instance_id)
+                assert instance.download_progress == 37.5
+                assert instance.state == (
+                    ModelInstanceStateEnum.ERROR
+                    if file_state == ModelFileStateEnum.ERROR
+                    else ModelInstanceStateEnum.DOWNLOADING
+                )
+                if file_state == ModelFileStateEnum.ERROR:
+                    assert instance.state_message == "revision main was not found"
+        await engine.dispose()
+
+    asyncio.run(run())
 
 
 class FakeAsyncSessionContext:
@@ -202,9 +397,7 @@ def test_worker_reconcile_deletes_multiple_instances_after_each_commit(tmp_path)
 
         controller = WorkerController.__new__(WorkerController)
         controller._engine = engine
-        with patch(
-            "gpustack.server.services.delete_cache_by_key", new=AsyncMock()
-        ):
+        with patch("gpustack.server.services.delete_cache_by_key", new=AsyncMock()):
             await controller._reconcile(
                 Event(
                     type=EventType.DELETED,
@@ -217,7 +410,7 @@ def test_worker_reconcile_deletes_multiple_instances_after_each_commit(tmp_path)
                         state=WorkerStateEnum.READY,
                     ),
                 ),
-        )
+            )
 
         async with AsyncSession(engine) as session:
             instances = await ModelInstance.all_by_field(
@@ -269,9 +462,7 @@ def test_worker_deleted_event_does_not_restore_unreachable_instances(tmp_path):
 
         controller = WorkerController.__new__(WorkerController)
         controller._engine = engine
-        with patch(
-            "gpustack.server.services.delete_cache_by_key", new=AsyncMock()
-        ):
+        with patch("gpustack.server.services.delete_cache_by_key", new=AsyncMock()):
             await controller._reconcile(
                 Event(
                     type=EventType.DELETED,
@@ -284,7 +475,7 @@ def test_worker_deleted_event_does_not_restore_unreachable_instances(tmp_path):
                         state=WorkerStateEnum.READY,
                     ),
                 ),
-        )
+            )
 
         async with AsyncSession(engine) as session:
             instances = await ModelInstance.all_by_field(
@@ -666,7 +857,9 @@ def test_convert_to_public_class_handles_model_construct_snapshot():
     from gpustack.schemas.models import ModelInstance
 
     instance = new_model_instance(6, "test-6", 1)
-    instance.source = new_model(1, "test", huggingface_repo_id="Qwen/Qwen2.5-7B-Instruct").source
+    instance.source = new_model(
+        1, "test", huggingface_repo_id="Qwen/Qwen2.5-7B-Instruct"
+    ).source
     instance.__dict__["created_at"] = datetime.now()
     instance.__dict__["updated_at"] = datetime.now()
     snapshot = instance.__class__.model_construct(**instance.model_dump())
@@ -683,7 +876,9 @@ def test_convert_to_public_class_uses_public_schema_for_complete_data():
 
     now = datetime.now()
     instance = new_model_instance(7, "test-7", 1)
-    instance.source = new_model(1, "test", huggingface_repo_id="Qwen/Qwen2.5-7B-Instruct").source
+    instance.source = new_model(
+        1, "test", huggingface_repo_id="Qwen/Qwen2.5-7B-Instruct"
+    ).source
     instance.huggingface_repo_id = "Qwen/Qwen2.5-7B-Instruct"
     instance.__dict__["created_at"] = now
     instance.__dict__["updated_at"] = now
@@ -717,9 +912,7 @@ def test_sync_replicas_puts_placement_override_on_new_instances_only():
                 gpu_selector=GPUSelector(gpu_ids=["host4090:cuda:0"])
             ),
             PlacementOverrideReplicaGroup(
-                gpu_selector=GPUSelector(
-                    gpu_ids=["host4080:cuda:0", "host4080:cuda:1"]
-                )
+                gpu_selector=GPUSelector(gpu_ids=["host4080:cuda:0", "host4080:cuda:1"])
             ),
         ]
     )
@@ -848,9 +1041,15 @@ def test_sync_replicas_accepts_new_replica_groups_name():
 def test_sync_replicas_deletes_specified_scale_in_instances_as_whole_replicas():
     model = new_model(1, "test", 1, huggingface_repo_id="Qwen/Qwen2.5-7B-Instruct")
     instances = [
-        new_model_instance(1, "test-1", model.id, 1, ModelInstanceStateEnum.RUNNING, [0, 1]),
-        new_model_instance(2, "test-2", model.id, 1, ModelInstanceStateEnum.RUNNING, [2, 3]),
-        new_model_instance(3, "test-3", model.id, 1, ModelInstanceStateEnum.RUNNING, [4, 5]),
+        new_model_instance(
+            1, "test-1", model.id, 1, ModelInstanceStateEnum.RUNNING, [0, 1]
+        ),
+        new_model_instance(
+            2, "test-2", model.id, 1, ModelInstanceStateEnum.RUNNING, [2, 3]
+        ),
+        new_model_instance(
+            3, "test-3", model.id, 1, ModelInstanceStateEnum.RUNNING, [4, 5]
+        ),
     ]
     deleted_instances = []
 
@@ -884,8 +1083,12 @@ def test_sync_replicas_deletes_specified_scale_in_instances_as_whole_replicas():
 def test_sync_replicas_serializes_scale_down_for_same_model():
     model = new_model(1, "test", 1, huggingface_repo_id="Qwen/Qwen2.5-7B-Instruct")
     remaining_instances = {
-        1: new_model_instance(1, "test-1", model.id, 1, ModelInstanceStateEnum.RUNNING, [0]),
-        2: new_model_instance(2, "test-2", model.id, 1, ModelInstanceStateEnum.RUNNING, [1]),
+        1: new_model_instance(
+            1, "test-1", model.id, 1, ModelInstanceStateEnum.RUNNING, [0]
+        ),
+        2: new_model_instance(
+            2, "test-2", model.id, 1, ModelInstanceStateEnum.RUNNING, [1]
+        ),
     }
     deleted_instance_ids = []
 
@@ -935,8 +1138,12 @@ def test_sync_replicas_serializes_scale_down_for_same_model():
 def test_sync_replicas_rechecks_current_instances_before_delete():
     model = new_model(1, "test", 1, huggingface_repo_id="Qwen/Qwen2.5-7B-Instruct")
     stale_instances = [
-        new_model_instance(1, "test-1", model.id, 1, ModelInstanceStateEnum.RUNNING, [0]),
-        new_model_instance(2, "test-2", model.id, 1, ModelInstanceStateEnum.RUNNING, [1]),
+        new_model_instance(
+            1, "test-1", model.id, 1, ModelInstanceStateEnum.RUNNING, [0]
+        ),
+        new_model_instance(
+            2, "test-2", model.id, 1, ModelInstanceStateEnum.RUNNING, [1]
+        ),
     ]
     current_instances = [stale_instances[0]]
     all_by_field_results = [stale_instances, current_instances]
