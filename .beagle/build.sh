@@ -19,6 +19,14 @@ if [ -n "${PYPI_HOST:-}" ]; then
 fi
 
 # 检查并安装 poetry
+if [ "${BACKEND:-}" = "corex" ]; then
+  if ! python3 -c 'import poetry.core, packaging' 2>/dev/null; then
+    python3 -m pip install "${PIP_INSTALL_ARGS[@]}" poetry-core packaging
+  fi
+  python3 .beagle/build_corex_wheel.py --version "$VERSION" --ui-version "$UI_VERSION"
+  exit 0
+fi
+
 if ! command -v poetry &> /dev/null; then
   echo "Poetry not found, installing..."
   python3 -m pip install "${PIP_INSTALL_ARGS[@]}" poetry
@@ -53,7 +61,7 @@ else
   rm -rf "$UI_TMP"
   mkdir -p "$UI_TMP"
 
-  if ! curl --retry 3 --retry-connrefused --retry-delay 3 -sSfL \
+  if ! curl --retry 12 --retry-all-errors --retry-delay 10 -sSfL \
     "https://cache.ali.wodcloud.com/vscode/gpustack/gpustack-ui-${UI_VERSION}.tar.gz" | \
     tar -xzf - --directory "$UI_TMP" 2>/dev/null; then
     echo "Failed to download UI assets for ${UI_VERSION}."

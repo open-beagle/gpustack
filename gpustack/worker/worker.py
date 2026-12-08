@@ -28,8 +28,14 @@ from gpustack.utils.process import add_signal_handlers_in_loop
 from gpustack.utils.system_check import check_glibc_version
 from gpustack.utils.task import run_periodically_in_thread
 from gpustack.worker.model_file_manager import ModelFileManager
+from gpustack.worker.model_preheat.executor import build_preheat_role_handlers
+from gpustack.worker.model_preheat.manager import ModelPreheatManager
+from gpustack.worker.model_storage_sync_manager import ModelStorageSyncManager
 from gpustack.worker.serve_manager import ServeManager
-from gpustack.worker.startup_cleanup import cleanup_stale_model_instances
+from gpustack.worker.startup_cleanup import (
+    cleanup_stale_model_instances,
+    reconcile_ready_model_files,
+)
 from gpustack.worker.exporter import MetricExporter
 from gpustack.worker.tools_manager import ToolsManager
 from gpustack.worker.worker_manager import WorkerManager
@@ -197,9 +203,11 @@ class Worker:
         add_signal_handlers_in_loop()
 
         self._get_current_worker_id()
+        self._worker_manager.sync_worker_status()
         cleanup_stale_model_instances(
             self._clientset, self._worker_id, self._worker_name
         )
+        reconcile_ready_model_files(self._clientset, self._worker_id, self._worker_name)
         if self._exporter_enabled:
             # Start the metric exporter with retry.
             run_periodically_in_thread(self._exporter.start, 15)
@@ -209,7 +217,7 @@ class Worker:
             run_periodically_in_thread(self._check_worker_ip_change, 15)
 
         # Report the worker node status to the server every 30 seconds.
-        run_periodically_in_thread(self._worker_manager.sync_worker_status, 30)
+        run_periodically_in_thread(self._worker_manager.sync_worker_status, 30, 30)
 
         if not self._config.disable_rpc_servers:
             # Start rpc server instances with restart.
@@ -239,6 +247,25 @@ class Worker:
             worker_id=self._worker_id, clientset=self._clientset, cfg=self._config
         )
         self._create_async_task(model_file_manager.watch_model_files())
+
+        model_storage_sync_manager = ModelStorageSyncManager(
+            worker_id=self._worker_id, clientset=self._clientset, cfg=self._config
+        )
+        self._create_async_task(
+            model_storage_sync_manager.watch_model_storage_sync_tasks()
+        )
+
+        model_preheat_manager = ModelPreheatManager(
+            worker_id=self._worker_id,
+            worker_uuid=self._worker_uuid,
+            clientset=self._clientset,
+            role_handlers=build_preheat_role_handlers(
+                self._config.cache_dir,
+                huggingface_token=self._config.huggingface_token,
+            ),
+            idle_check=serve_manager.is_idle,
+        )
+        self._create_async_task(model_preheat_manager.watch_model_preheat_tasks())
 
         await asyncio.gather(*self._async_tasks)
 

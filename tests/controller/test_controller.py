@@ -2,6 +2,9 @@ import asyncio
 from datetime import datetime
 from typing import List
 import pytest
+from sqlalchemy.ext.asyncio import create_async_engine
+from sqlmodel import SQLModel
+from sqlmodel.ext.asyncio.session import AsyncSession
 from gpustack.policies.base import ModelInstanceScore
 
 from gpustack.schemas.links import ModelInstanceModelFileLink
@@ -9,12 +12,14 @@ from gpustack.schemas.model_files import ModelFile, ModelFileStateEnum
 from gpustack.schemas.models import (
     ComputedResourceClaim,
     GPUSelector,
+    Model,
+    ModelInstance,
     ModelPlacementOverride,
     PlacementOverrideReplicaGroup,
     ModelInstanceStateEnum,
     SourceEnum,
 )
-from gpustack.schemas.workers import WorkerStateEnum
+from gpustack.schemas.workers import Worker, WorkerStateEnum
 from gpustack.server.controllers import (
     ModelInstanceController,
     WorkerController,
@@ -22,6 +27,7 @@ from gpustack.server.controllers import (
     ensure_model_instance_file_links,
     find_scale_down_candidates,
     get_model_instance_ids_for_model_file,
+    get_model_files_for_instance,
     safe_event_attr,
     sync_replicas,
 )
@@ -147,6 +153,273 @@ def test_worker_reconcile_skips_expired_event_data_without_implicit_io():
     list_mock.assert_not_awaited()
 
 
+def test_worker_reconcile_deletes_multiple_instances_after_each_commit(tmp_path):
+    async def run():
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{tmp_path / 'worker-instance-delete.db'}"
+        )
+        async with engine.begin() as connection:
+            await connection.run_sync(
+                SQLModel.metadata.create_all,
+                tables=[
+                    Model.__table__,
+                    ModelInstance.__table__,
+                    ModelFile.__table__,
+                    ModelInstanceModelFileLink.__table__,
+                ],
+            )
+
+        async with AsyncSession(engine) as session:
+            session.add(
+                Model(
+                    id=3,
+                    name="model-a",
+                    source=SourceEnum.LOCAL_PATH,
+                    local_path="/models/a",
+                )
+            )
+            session.add_all(
+                [
+                    ModelInstance(
+                        name="instance-1",
+                        model_id=3,
+                        model_name="model-a",
+                        worker_name="worker-a",
+                        source=SourceEnum.LOCAL_PATH,
+                        local_path="/models/a",
+                    ),
+                    ModelInstance(
+                        name="instance-2",
+                        model_id=3,
+                        model_name="model-a",
+                        worker_name="worker-a",
+                        source=SourceEnum.LOCAL_PATH,
+                        local_path="/models/a",
+                    ),
+                ]
+            )
+            await session.commit()
+
+        controller = WorkerController.__new__(WorkerController)
+        controller._engine = engine
+        with patch(
+            "gpustack.server.services.delete_cache_by_key", new=AsyncMock()
+        ):
+            await controller._reconcile(
+                Event(
+                    type=EventType.DELETED,
+                    data=Worker(
+                        name="worker-a",
+                        hostname="worker-a",
+                        ip="127.0.0.1",
+                        port=10150,
+                        worker_uuid="worker-a-uuid",
+                        state=WorkerStateEnum.READY,
+                    ),
+                ),
+        )
+
+        async with AsyncSession(engine) as session:
+            instances = await ModelInstance.all_by_field(
+                session, "worker_name", "worker-a"
+            )
+            assert instances == []
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_worker_deleted_event_does_not_restore_unreachable_instances(tmp_path):
+    async def run():
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{tmp_path / 'worker-unreachable-delete.db'}"
+        )
+        async with engine.begin() as connection:
+            await connection.run_sync(
+                SQLModel.metadata.create_all,
+                tables=[
+                    Model.__table__,
+                    ModelInstance.__table__,
+                    ModelFile.__table__,
+                    ModelInstanceModelFileLink.__table__,
+                ],
+            )
+
+        async with AsyncSession(engine) as session:
+            session.add(
+                Model(
+                    id=3,
+                    name="model-a",
+                    source=SourceEnum.LOCAL_PATH,
+                    local_path="/models/a",
+                )
+            )
+            session.add(
+                ModelInstance(
+                    name="instance-unreachable",
+                    model_id=3,
+                    model_name="model-a",
+                    worker_name="worker-a",
+                    source=SourceEnum.LOCAL_PATH,
+                    local_path="/models/a",
+                    state=ModelInstanceStateEnum.UNREACHABLE,
+                )
+            )
+            await session.commit()
+
+        controller = WorkerController.__new__(WorkerController)
+        controller._engine = engine
+        with patch(
+            "gpustack.server.services.delete_cache_by_key", new=AsyncMock()
+        ):
+            await controller._reconcile(
+                Event(
+                    type=EventType.DELETED,
+                    data=Worker(
+                        name="worker-a",
+                        hostname="worker-a",
+                        ip="127.0.0.1",
+                        port=10150,
+                        worker_uuid="worker-a-uuid",
+                        state=WorkerStateEnum.READY,
+                    ),
+                ),
+        )
+
+        async with AsyncSession(engine) as session:
+            instances = await ModelInstance.all_by_field(
+                session, "worker_name", "worker-a"
+            )
+            assert instances == []
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_worker_reconcile_reloads_attached_expired_event_by_identity(tmp_path):
+    async def run():
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'worker.db'}")
+        async with engine.begin() as connection:
+            await connection.run_sync(
+                SQLModel.metadata.create_all, tables=[Worker.__table__]
+            )
+        async with AsyncSession(engine, expire_on_commit=True) as real_session:
+            expired = Worker(
+                name="worker-a",
+                hostname="worker-a",
+                ip="127.0.0.1",
+                port=10150,
+                worker_uuid="worker-a-uuid",
+                state=WorkerStateEnum.READY,
+            )
+            real_session.add(expired)
+            await real_session.commit()
+            assert expired.model_dump() == {}
+
+            controller = WorkerController.__new__(WorkerController)
+            controller._engine = object()
+            fake_session = AsyncMock()
+            current = Worker(
+                id=1,
+                name="worker-a",
+                hostname="worker-a",
+                ip="127.0.0.1",
+                port=10150,
+                worker_uuid="worker-a-uuid",
+                state=WorkerStateEnum.READY,
+            )
+            reload_mock = AsyncMock(return_value=current)
+            list_mock = AsyncMock(return_value=[])
+            with (
+                patch(
+                    "gpustack.server.controllers.AsyncSession",
+                    return_value=FakeAsyncSessionContext(fake_session),
+                ),
+                patch(
+                    "gpustack.server.controllers.Worker.one_by_id",
+                    new=reload_mock,
+                ),
+                patch(
+                    "gpustack.server.controllers.ModelInstance.all_by_field",
+                    new=list_mock,
+                ),
+            ):
+                await controller._reconcile(Event(type=EventType.UPDATED, data=expired))
+
+            reload_mock.assert_awaited_once_with(fake_session, 1)
+            list_mock.assert_awaited_once_with(fake_session, "worker_name", "worker-a")
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_worker_state_update_handles_multiple_instances_with_expiring_session(tmp_path):
+    async def run():
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{tmp_path / 'worker-state-update.db'}"
+        )
+        async with engine.begin() as connection:
+            await connection.run_sync(
+                SQLModel.metadata.create_all,
+                tables=[
+                    Model.__table__,
+                    ModelInstance.__table__,
+                    ModelFile.__table__,
+                    ModelInstanceModelFileLink.__table__,
+                ],
+            )
+
+        async with AsyncSession(engine, expire_on_commit=True) as session:
+            session.add(
+                Model(
+                    id=3,
+                    name="model-a",
+                    source=SourceEnum.LOCAL_PATH,
+                    local_path="/models/a",
+                )
+            )
+            session.add_all(
+                [
+                    ModelInstance(
+                        name=f"instance-{index}",
+                        model_id=3,
+                        model_name="model-a",
+                        worker_name="worker-a",
+                        source=SourceEnum.LOCAL_PATH,
+                        local_path="/models/a",
+                        state=ModelInstanceStateEnum.RUNNING,
+                    )
+                    for index in range(2)
+                ]
+            )
+            await session.commit()
+            instances = await ModelInstance.all_by_field(
+                session, "worker_name", "worker-a"
+            )
+            controller = WorkerController.__new__(WorkerController)
+            with patch("gpustack.server.services.delete_cache_by_key", new=AsyncMock()):
+                await controller.update_instance_states(
+                    session,
+                    instances,
+                    ModelInstanceStateEnum.RUNNING,
+                    ModelInstanceStateEnum.UNREACHABLE,
+                    "Worker is unreachable from the server",
+                    "worker is unreachable",
+                )
+
+        async with AsyncSession(engine) as session:
+            instances = await ModelInstance.all_by_field(
+                session, "worker_name", "worker-a"
+            )
+            assert [instance.state for instance in instances] == [
+                ModelInstanceStateEnum.UNREACHABLE,
+                ModelInstanceStateEnum.UNREACHABLE,
+            ]
+        await engine.dispose()
+
+    asyncio.run(run())
+
+
 def test_ensure_model_instance_file_links_adds_missing_links():
     session = FakeSession()
     instance = new_model_instance(376, "test-376", 80)
@@ -197,6 +470,37 @@ def test_get_model_instance_ids_for_model_file_reads_link_table():
     instance_ids = asyncio.run(get_model_instance_ids_for_model_file(session, 149))
 
     assert instance_ids == [376]
+
+
+def test_get_model_files_for_instance_filters_same_source():
+    class FakeModelFileService:
+        def __init__(self, session):
+            pass
+
+        async def get_by_source_index(self, source_index):
+            return [
+                ModelFile(
+                    id=89,
+                    source=SourceEnum.MODEL_SCOPE,
+                    model_scope_model_id="BAAI/bge-reranker-v2-m3",
+                    worker_id=1,
+                ),
+                ModelFile(
+                    id=113,
+                    source=SourceEnum.HUGGING_FACE,
+                    huggingface_repo_id="BAAI/bge-reranker-v2-m3",
+                    worker_id=1,
+                ),
+            ]
+
+    instance = new_model_instance(1, "bge-reranker", 6, worker_id=1)
+    instance.source = SourceEnum.HUGGING_FACE
+    instance.huggingface_repo_id = "BAAI/bge-reranker-v2-m3"
+
+    with patch("gpustack.server.controllers.ModelFileService", FakeModelFileService):
+        model_files = asyncio.run(get_model_files_for_instance(FakeSession(), instance))
+
+    assert [model_file.id for model_file in model_files] == [113]
 
 
 def test_ensure_instance_model_file_links_existing_files_before_sync():

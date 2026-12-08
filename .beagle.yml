@@ -96,71 +96,6 @@ steps:
 
 ---
 kind: pipeline
-name: corex
-
-trigger:
-  branch:
-    - release-corex
-
-volumes:
-  - name: docker
-    host:
-      path: /var/run/docker.sock
-
-workspace:
-  path: /go/src/github.com/open-beagle/gpustack
-
-clone:
-  disable: true
-
-steps:
-  - name: s3-cache
-    image: registry-vpc.cn-qingdao.aliyuncs.com/wod/devops-s3-cache:1.0
-    settings:
-      restore: true
-      mount:
-        - ./.git
-      endpoint: https://cache.ali.wodcloud.com
-      access_key:
-        from_secret: S3_ACCESS_KEY_ALIYUN
-      secret_key:
-        from_secret: S3_SECRET_KEY_ALIYUN
-
-  - name: fetch
-    image: registry-vpc.cn-qingdao.aliyuncs.com/wod/devops-git:1.0
-    settings:
-      proxy:
-        from_secret: SOCKS5_PROXY
-
-  - name: python
-    image: registry-vpc.cn-qingdao.aliyuncs.com/wod/python:3.10-bookworm
-    environment:
-      VERSION: v0.7.6
-      UI_VERSION: v0.7.6
-      POETRY_PYPI_MIRROR_INDEX: https://pypi.tuna.tsinghua.edu.cn/simple/
-    commands:
-      - bash .beagle/build.sh
-
-  # 天数智芯
-  - name: docker-corex
-    image: registry-vpc.cn-qingdao.aliyuncs.com/wod/devops-docker:1.0
-    volumes:
-      - name: docker
-        path: /var/run/docker.sock
-    settings:
-      base: registry-vpc.cn-qingdao.aliyuncs.com/wod/corex:mr-bi150-4.3.0-x86-ubuntu20.04-py3.10-poc-llm-infer-v1.2.3
-      dockerfile: .beagle/corex.dockerfile
-      repo: wod/windstack
-      version: "v0.7.6-corex"
-      args: "TARGETOS=linux,TARGETARCH=amd64"
-      registry: registry-vpc.cn-qingdao.aliyuncs.com
-      registry_user:
-        from_secret: REGISTRY_USER_ALIYUN
-      registry_password:
-        from_secret: REGISTRY_PASSWORD_ALIYUN
-
----
-kind: pipeline
 name: harbor
 
 trigger:
@@ -226,16 +161,6 @@ steps:
       registry_password:
         from_secret: REGISTRY_PASSWORD_ALIYUN
 
-  - name: harbor-corex
-    image: registry-vpc.cn-qingdao.aliyuncs.com/wod/devops-docker-tag:1.0
-    settings:
-      source: registry-vpc.cn-qingdao.aliyuncs.com/wod/windstack:v0.7.6-corex
-      target: registry-vpc.cn-qingdao.aliyuncs.com/wod/windstack:v0.7-corex
-      registry: registry-vpc.cn-qingdao.aliyuncs.com
-      registry_user:
-        from_secret: REGISTRY_USER_ALIYUN
-      registry_password:
-        from_secret: REGISTRY_PASSWORD_ALIYUN
 ---
 kind: secret
 name: SOCKS5_PROXY

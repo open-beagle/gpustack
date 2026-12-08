@@ -51,7 +51,7 @@ EVENT_ACTION_AUTO_SINGLE_WORKER_MULTI_GPU = (
     "auto_single_worker_multi_gpu_scheduling_msg"
 )
 EVENT_ACTION_AUTO_SINGLE_GPU = "auto_single_gpu_scheduling_msg"
-VLLM_OMNI_DIFFUSION_WEIGHT_MULTIPLIER = 1.25
+VLLM_OMNI_DIFFUSION_WEIGHT_MULTIPLIER = 1.8
 VLLM_OMNI_DIFFUSION_FRAMEWORK_OVERHEAD = 4 * 1024**3
 VLLM_OMNI_DIFFUSION_KEYWORDS = [
     "qwen-image",
@@ -66,7 +66,6 @@ VLLM_OMNI_DIFFUSION_KEYWORDS = [
     "hunyuan-dit",
     "pixart",
 ]
-VLLM_OMNI_DIFFUSION_GPU_WEIGHT_PREFIXES = ("transformer/", "unet/", "vae/")
 
 
 def is_vllm_omni_diffusion_model(model: Model) -> bool:
@@ -136,11 +135,7 @@ async def estimate_model_vram(model: Model, token: Optional[str] = None) -> int:
                     model,
                     token,
                     recursive=is_vllm_omni_diffusion,
-                    file_name_prefixes=(
-                        VLLM_OMNI_DIFFUSION_GPU_WEIGHT_PREFIXES
-                        if is_vllm_omni_diffusion
-                        else None
-                    ),
+                    file_name_prefixes=None,
                 ),
                 timeout=timeout_in_seconds,
             )
@@ -148,11 +143,7 @@ async def estimate_model_vram(model: Model, token: Optional[str] = None) -> int:
             weight_size = get_local_model_weight_size(
                 model.local_path,
                 recursive=is_vllm_omni_diffusion,
-                file_name_prefixes=(
-                    VLLM_OMNI_DIFFUSION_GPU_WEIGHT_PREFIXES
-                    if is_vllm_omni_diffusion
-                    else None
-                ),
+                file_name_prefixes=None,
             )
     except asyncio.TimeoutError:
         logger.warning(f"Timeout when getting weight size for model {model.name}")
@@ -173,21 +164,31 @@ def get_vllm_omni_requested_gpu_count(model: Model) -> Optional[int]:
     if get_backend(model) != BackendEnum.VLLM_OMNI:
         return None
 
+    hsdp_gpu_count = None
+    if find_bool_parameter(model.backend_parameters, ["use-hsdp"]):
+        hsdp_shard_size = find_parameter(
+            model.backend_parameters, ["hsdp-shard-size"]
+        )
+        if hsdp_shard_size:
+            hsdp_replicate_size = find_parameter(
+                model.backend_parameters, ["hsdp-replicate-size"]
+            )
+            hsdp_gpu_count = int(hsdp_shard_size) * int(hsdp_replicate_size or 1)
+
     num_gpus = find_parameter(model.backend_parameters, ["num-gpus"])
     if num_gpus:
-        return int(num_gpus)
+        num_gpus = int(num_gpus)
+        if hsdp_gpu_count and num_gpus != hsdp_gpu_count:
+            raise ValueError(
+                "vLLM-Omni HSDP GPU count mismatch: "
+                f"--num-gpus={num_gpus}, but --hsdp-shard-size * "
+                f"--hsdp-replicate-size = {hsdp_gpu_count}. "
+                "Align these parameters so the scheduler reserves the same number "
+                "of GPUs that vLLM-Omni will use."
+            )
+        return num_gpus
 
-    if not find_bool_parameter(model.backend_parameters, ["use-hsdp"]):
-        return None
-
-    hsdp_shard_size = find_parameter(model.backend_parameters, ["hsdp-shard-size"])
-    if not hsdp_shard_size:
-        return None
-
-    hsdp_replicate_size = find_parameter(
-        model.backend_parameters, ["hsdp-replicate-size"]
-    )
-    return int(hsdp_shard_size) * int(hsdp_replicate_size or 1)
+    return hsdp_gpu_count
 
 
 def parse_model_size_by_name(model_name: str) -> int:
