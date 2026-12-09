@@ -83,13 +83,14 @@ def match_file_and_calculate_size(
 
         rfilename = sibling.rfilename
 
-        if filename and fnmatch.fnmatch(rfilename, filename):
+        if filename and match_repo_file_path(rfilename, filename):
             selected_files.append(rfilename)
             match_files.append(sibling)
-        elif extra_filename and fnmatch.fnmatch(rfilename, extra_filename):
+        elif extra_filename and match_repo_file_path(rfilename, extra_filename):
             extra_files.append(rfilename)
             match_files.append(sibling)
 
+    extra_files = prefer_same_parent_paths(selected_files, extra_files)
     best_extra = select_most_suitable_extra_file(extra_files)
     if best_extra:
         selected_files.append(best_extra)
@@ -143,15 +144,20 @@ def match_hugging_face_files(
         rel_path = Path(file).relative_to(repo_id)
         file_list.append(rel_path.as_posix())
 
-    matching_files = [file for file in file_list if fnmatch.fnmatch(file, filename)]  # type: ignore
+    matching_files = [
+        file for file in file_list if match_repo_file_path(file, filename)
+    ]  # type: ignore
     matching_files = sorted(matching_files)
 
     if extra_filename is None:
         return matching_files
 
     extra_matching_files = [
-        file for file in file_list if fnmatch.fnmatch(file, extra_filename)
+        file for file in file_list if match_repo_file_path(file, extra_filename)
     ]
+    extra_matching_files = prefer_same_parent_paths(
+        matching_files, extra_matching_files
+    )
     extra_file = select_most_suitable_extra_file(extra_matching_files)
     if extra_file:
         matching_files.append(extra_file)
@@ -224,10 +230,41 @@ def list_repo(
 
 
 def filter_filename(file_path: str, file_paths: List[str]):
-    matching_paths = [p for p in file_paths if fnmatch.fnmatch(p, file_path)]
+    matching_paths = [
+        p for p in file_paths if match_repo_file_path(p, file_path)
+    ]
     matching_paths = sorted(matching_paths)
 
     return matching_paths
+
+
+def match_repo_file_path(file_path: str, pattern: str) -> bool:
+    """匹配仓库相对路径，并兼容只填写文件名的旧配置。"""
+    if not file_path or not pattern:
+        return False
+    if fnmatch.fnmatch(file_path, pattern):
+        return True
+    return "/" not in pattern and fnmatch.fnmatch(
+        file_path.rsplit("/", 1)[-1], pattern
+    )
+
+
+def _file_path_parent(file_path: str) -> str:
+    return file_path.rsplit("/", 1)[0] if "/" in file_path else ""
+
+
+def prefer_same_parent_paths(
+    primary_paths: List[str], extra_paths: List[str]
+) -> List[str]:
+    if not primary_paths or not extra_paths:
+        return extra_paths
+    primary_parent = _file_path_parent(sorted(primary_paths)[0])
+    same_parent_paths = [
+        path
+        for path in extra_paths
+        if _file_path_parent(path) == primary_parent
+    ]
+    return same_parent_paths
 
 
 def match_model_scope_file_paths(
@@ -245,15 +282,18 @@ def match_model_scope_file_paths(
     if root is not None:
         file_paths = [p for p in file_paths if fnmatch.fnmatch(p, f"{root}/*")]
 
-    matching_paths = [p for p in file_paths if fnmatch.fnmatch(p, file_path)]
+    matching_paths = [p for p in file_paths if match_repo_file_path(p, file_path)]
     matching_paths = sorted(matching_paths)
 
     if extra_file_path is None:
         return matching_paths
 
     extra_matching_paths = [
-        p for p in file_paths if fnmatch.fnmatch(p, extra_file_path)
+        p for p in file_paths if match_repo_file_path(p, extra_file_path)
     ]
+    extra_matching_paths = prefer_same_parent_paths(
+        matching_paths, extra_matching_paths
+    )
     extra_matching_paths = sorted(extra_matching_paths, reverse=True)
     if extra_matching_paths:
         # Add the first element of the extra matching paths to the matching paths

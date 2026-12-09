@@ -99,6 +99,44 @@ def test_regular_model_download_uses_exact_commit(commit_api, tmp_path):
     assert commit_api.download_repo.call_count == 0
 
 
+def test_regular_model_download_matches_nested_dict_paths_and_same_directory_mmproj(
+    monkeypatch, tmp_path
+):
+    api = Mock()
+    api.list_repo_files.return_value = [
+        {"path": "UD-Q8_K_XL/model.gguf", "type": "blob"},
+        {"path": "UD-Q8_K_XL/mmproj-model-f32.gguf", "type": "blob"},
+        {"path": "UD-Q4_K_XL/mmproj-model-f16.gguf", "type": "blob"},
+    ]
+    monkeypatch.setattr(downloaders, "ModelScopeHubApi", lambda: api)
+
+    destination = tmp_path / "model"
+    with monkeypatch.context() as patch:
+        snapshot = Mock(return_value=str(destination))
+        patch.setattr(
+            downloaders.ModelScopeDownloader,
+            "_snapshot_download_with_retry",
+            snapshot,
+        )
+        result = downloaders.ModelScopeDownloader.download(
+            MODEL_ID,
+            file_path="model.gguf",
+            extra_file_path="*mmproj*.gguf",
+            local_dir=str(destination),
+            cache_dir=str(tmp_path / "cache"),
+            revision=COMMIT,
+        )
+
+    assert result == [
+        str(destination / "UD-Q8_K_XL/model.gguf"),
+        str(destination / "UD-Q8_K_XL/mmproj-model-f32.gguf"),
+    ]
+    assert snapshot.call_args.kwargs["allow_patterns"] == [
+        "UD-Q8_K_XL/model.gguf",
+        "UD-Q8_K_XL/mmproj-model-f32.gguf",
+    ]
+
+
 @pytest.mark.parametrize("progress", [False, True])
 def test_commit_download_failure_is_not_silently_accepted(
     commit_api, tmp_path, progress

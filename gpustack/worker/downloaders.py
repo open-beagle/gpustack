@@ -37,7 +37,9 @@ from gpustack.schemas.models import Model, ModelSource, SourceEnum, get_mmproj_f
 from gpustack.utils import file
 from gpustack.utils.hub import (
     match_hugging_face_files,
+    match_repo_file_path,
     match_model_scope_file_paths,
+    prefer_same_parent_paths,
     FileEntry,
 )
 from gpustack.worker.downloader_s3 import S3Downloader
@@ -1396,8 +1398,8 @@ class ModelScopeDownloader:
 
                 downloaded_path = local_downloader.download(
                     s3_path,
-                    cache_dir=cache_dir,
-                    strip_prefix=cls._local_modelscope_cache_strip_prefix(cfg),
+                    cache_dir=local_dir,
+                    strip_prefix=cls._local_modelscope_model_strip_prefix(s3_path),
                 )
                 logger.info(f"从本地 S3 下载成功: {downloaded_path}")
 
@@ -1411,7 +1413,7 @@ class ModelScopeDownloader:
                             all_files.append(rel_path)
 
                     matching_files = [
-                        f for f in all_files if fnmatch.fnmatch(f, file_path)
+                        f for f in all_files if match_repo_file_path(f, file_path)
                     ]
                     if len(matching_files) == 0:
                         raise ValueError(
@@ -1419,11 +1421,14 @@ class ModelScopeDownloader:
                         )
 
                     if extra_file_path:
-                        matching_files.extend(
+                        extra_files = [
                             f
                             for f in all_files
-                            if fnmatch.fnmatch(f, extra_file_path)
+                            if match_repo_file_path(f, extra_file_path)
                             and f not in matching_files
+                        ]
+                        matching_files.extend(
+                            prefer_same_parent_paths(matching_files, extra_files)
                         )
 
                     return [os.path.join(downloaded_path, f) for f in matching_files]
@@ -1451,15 +1456,31 @@ class ModelScopeDownloader:
                         model_id, "model", revision=revision, recursive=True
                     )
                     remote_paths = [
-                        item.path if hasattr(item, "path") else str(item)
+                        item.get("path") or item.get("Path")
+                        if isinstance(item, dict)
+                        else getattr(item, "path", None)
                         for item in remote_files
                     ]
-                    matching_files = [
+                    remote_paths = [path for path in remote_paths if path]
+                    matching_files = sorted(
                         path
                         for path in remote_paths
-                        if fnmatch.fnmatch(path, file_path)
-                        or (extra_file_path and fnmatch.fnmatch(path, extra_file_path))
-                    ]
+                        if match_repo_file_path(path, file_path)
+                    )
+                    if extra_file_path:
+                        extra_files = [
+                            path
+                            for path in remote_paths
+                            if match_repo_file_path(path, extra_file_path)
+                            and path not in matching_files
+                        ]
+                        matching_files.extend(
+                            sorted(
+                                prefer_same_parent_paths(
+                                    matching_files, extra_files
+                                )
+                            )
+                        )
                 else:
                     matching_files = match_model_scope_file_paths(
                         model_id, file_path, extra_file_path

@@ -1,4 +1,3 @@
-import fnmatch
 import hashlib
 import json
 import re
@@ -10,6 +9,7 @@ from modelscope.hub.api import HubApi
 from modelscope_hub.api import HubApi as ModelScopeHubApi
 
 from gpustack.worker.model_preheat.identity import encode_path, normalize_source
+from gpustack.utils.hub import match_repo_file_path
 
 
 class ModelPreheatRevisionResolutionError(ValueError):
@@ -194,9 +194,11 @@ def modelscope_file_selected(
     if not path:
         return False
     included = not include_patterns or any(
-        fnmatch.fnmatch(path, pattern) for pattern in include_patterns
+        match_repo_file_path(path, pattern) for pattern in include_patterns
     )
-    excluded = any(fnmatch.fnmatch(path, pattern) for pattern in exclude_patterns)
+    excluded = any(
+        match_repo_file_path(path, pattern) for pattern in exclude_patterns
+    )
     if not included or excluded:
         return False
     if is_modelscope_git_metadata_path(

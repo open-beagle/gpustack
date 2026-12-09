@@ -108,6 +108,50 @@ def test_modelscope_local_s3_cache_miss_raises(tmp_path):
     snapshot.assert_not_called()
 
 
+def test_modelscope_local_s3_download_uses_requested_local_dir(tmp_path):
+    cfg = Config(
+        data_dir=str(tmp_path),
+        worker_local_s3_host="local-minio.example.com",
+        worker_local_s3_access_key="access",
+        worker_local_s3_secret_key="secret",
+        worker_local_s3_modelscope_prefix="s3://model-cache/modelscope",
+    )
+    target = tmp_path / "target"
+    (target / "UD-Q8_K_XL").mkdir(parents=True)
+    (target / "UD-Q8_K_XL/model.gguf").write_bytes(b"model")
+    (target / "UD-Q8_K_XL/mmproj-model-f32.gguf").write_bytes(b"mmproj")
+    (target / "UD-Q4_K_XL/mmproj-model-f16.gguf").parent.mkdir()
+    (target / "UD-Q4_K_XL/mmproj-model-f16.gguf").write_bytes(b"other")
+
+    downloader = Mock()
+    downloader.download.return_value = str(target)
+
+    with (
+        patch.object(ModelScopeDownloader, "check_s3_model_exists", return_value=True),
+        patch(
+            "gpustack.worker.downloaders.get_s3_downloader",
+            return_value=downloader,
+        ),
+    ):
+        result = ModelScopeDownloader.download(
+            model_id="Qwen/Qwen3.5-35B-A3B-FP8",
+            file_path="model.gguf",
+            extra_file_path="*mmproj*.gguf",
+            local_dir=str(target),
+            cache_dir=str(tmp_path / "cache"),
+            cfg=cfg,
+        )
+
+    assert result == [
+        str(target / "UD-Q8_K_XL/model.gguf"),
+        str(target / "UD-Q8_K_XL/mmproj-model-f32.gguf"),
+    ]
+    assert downloader.download.call_args.kwargs["cache_dir"] == str(target)
+    assert downloader.download.call_args.kwargs["strip_prefix"].endswith(
+        "modelscope/Qwen/Qwen3.5-35B-A3B-FP8/"
+    )
+
+
 def test_modelscope_file_info_local_s3_cache_miss_raises(tmp_path):
     cfg = Config(
         data_dir=str(tmp_path),

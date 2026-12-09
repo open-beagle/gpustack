@@ -22,6 +22,7 @@ from gpustack.utils.hub import (
     list_repo,
     match_hugging_face_files,
     match_model_scope_file_paths,
+    prefer_same_parent_paths,
 )
 from gpustack.utils import platform
 from gpustack.utils.third_party import third_party_bin_path
@@ -803,7 +804,9 @@ async def _gguf_parser_command_args_from_source(  # noqa: C901
             args.extend([file_arg, model_filename[0]])
 
             mmproj_filename = get_mmproj_filename(model)
-            mmproj_filename = filter_filename(mmproj_filename, repo_files)
+            mmproj_filename = prefer_same_parent_paths(
+                [model_filename[0]], filter_filename(mmproj_filename, repo_files)
+            )
             if mmproj_filename:
                 args.extend([mmproj_arg, mmproj_filename[0]])
 
@@ -855,12 +858,19 @@ def model_scope_file_path(model_id: str, file_path: str) -> str:
 
 def model_scope_mmproj_file_path(model: Model) -> Optional[str]:
     mmproj_filename = get_mmproj_filename(model)
+    model_file_paths = match_model_scope_file_paths(
+        model.model_scope_model_id, model.model_scope_file_path
+    )
+    if len(model_file_paths) == 0:
+        return None
+
     file_paths = match_model_scope_file_paths(
         model.model_scope_model_id, mmproj_filename
     )
     if len(file_paths) == 0:
         return None
 
+    file_paths = prefer_same_parent_paths([model_file_paths[0]], file_paths)
     file_paths = sorted(file_paths, reverse=True)
 
     return file_paths[0]
