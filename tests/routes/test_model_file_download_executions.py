@@ -792,9 +792,14 @@ def test_error_execution_requires_explicit_reset_before_reclaim(tmp_path):
 
     async def reset():
         async with AsyncSession(engine, expire_on_commit=False) as session:
+            model_file = await session.get(ModelFile, model_file_id)
+            model_file.download_progress = 37.5
+            session.add(model_file)
+            await session.commit()
             await reset_model_file(session, model_file_id)
+            return model_file.download_progress
 
-    asyncio.run(reset())
+    assert asyncio.run(reset()) == 37.5
     reclaimed = client.post(
         f"/v1/model-files/{model_file_id}/download-executions/claim"
     )

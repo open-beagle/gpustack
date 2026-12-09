@@ -9,6 +9,7 @@ from gpustack.worker.model_file_manager import (
     ModelFileManager,
     ModelFileDownloadTask,
     _complete_download_execution_with_retries,
+    _download_error_code,
     _retry_download_completion_ack,
 )
 import pytest
@@ -26,6 +27,13 @@ def test_download_task_keeps_original_failure_detail():
         == "revision main was not found"
     )
     assert result["error_message"] == "revision main was not found"
+
+
+def test_modelscope_revision_failure_uses_stable_error_code():
+    error = ValueError(
+        "The model: org/model has no revision: 0123456789abcdef0123456789abcdef01234567 !"
+    )
+    assert _download_error_code(error) == "revision_resolution_unavailable"
 
 
 @pytest.mark.asyncio

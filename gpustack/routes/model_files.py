@@ -550,7 +550,10 @@ async def reset_model_file(session: SessionDep, id: int):
             execution.finished_at = None
             session.add(execution)
         model_file.state = ModelFileStateEnum.DOWNLOADING
-        model_file.download_progress = 0
+        # 保留已经记录的进度。各下载器会复用本地临时文件继续传输，
+        # 重置为 0 会让前端错误地显示为从头开始，也会丢失用户对续传位置的判断。
+        if model_file.download_progress is None:
+            model_file.download_progress = 0
         model_file.state_message = ""
 
         await model_file.update(session)

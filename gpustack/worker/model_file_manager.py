@@ -50,6 +50,11 @@ max_concurrent_downloads = 5
 
 def _download_error_code(exc: Exception) -> str:
     message = getattr(exc, "message", None) or str(exc)
+    normalized_message = message.lower()
+    if "has no revision" in normalized_message or (
+        "revision" in normalized_message and "not found" in normalized_message
+    ):
+        return "revision_resolution_unavailable"
     stable_codes = {
         "model_artifact_not_found",
         "revision_resolution_unavailable",
@@ -394,6 +399,17 @@ class ModelFileManager:
                         str(local_dir / f"{TEMPORARY_FOLDER_NAME}/{filename_pattern}"),
                     ):
                         paths_to_delete.add(delete_file)
+                    # 新版 ModelScope SDK 可能将断点文件放在正式文件旁边，
+                    # 删除模型时一并清理，避免旧分片污染后续下载。
+                    for delete_file in await asyncio.to_thread(
+                        glob.glob,
+                        str(local_dir / f"{filename_pattern}*.incomplete"),
+                    ):
+                        paths_to_delete.add(delete_file)
+
+            elif model_file.source == SourceEnum.OLLAMA_LIBRARY:
+                for path in model_file.resolved_paths or []:
+                    paths_to_delete.add(f"{path}.part")
 
         except Exception as e:
             logger.error(
