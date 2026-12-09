@@ -218,6 +218,19 @@ def test_new_sdk_byte_progress_reaches_model_file_task(monkeypatch, tmp_path):
         max_workers=1,
     )
 
+    # ModelScope 还会创建以文件数为单位的汇总进度条，不能把它计入字节数。
+    with tqdm(total=2, desc="Fetching 2 files") as summary_bar:
+        summary_bar.update(2)
+
+    # 同一文件重试时不能把已下载字节重复累计。
+    with tqdm(
+        total=6,
+        initial=0,
+        unit="B",
+        desc="weights.bin",
+    ) as retry_bar:
+        retry_bar.update(6)
+
     percentages = [call.args[0] for call in task._update_progress_func.call_args_list]
     assert any(0 < progress < 100 for progress in percentages)
     assert percentages[-1] == 100

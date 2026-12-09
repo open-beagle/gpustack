@@ -78,6 +78,7 @@ from gpustack.utils.hub import get_pretrained_config
 from gpustack.utils.task import run_in_thread
 
 logger = logging.getLogger(__name__)
+PRETRAINED_CONFIG_TIMEOUT = 120
 
 
 class Scheduler:
@@ -963,7 +964,9 @@ async def evaluate_pretrained_config(model: Model, raise_raw: bool = False) -> b
     if not architectures:
         try:
             pretrained_config = await run_in_thread(
-                get_pretrained_config, timeout=30, model=model
+                get_pretrained_config,
+                timeout=PRETRAINED_CONFIG_TIMEOUT,
+                model=model,
             )
         except ValueError as e:
             # Skip value error exceptions and defaults to LLM catagory for certain cases.
@@ -993,10 +996,9 @@ async def evaluate_pretrained_config(model: Model, raise_raw: bool = False) -> b
 
     model_type = detect_model_type(architectures)
 
-    if model_type == CategoryEnum.UNKNOWN and not model.backend_version:
-        raise ValueError(
-            f"Not a supported model. Detected architectures: {architectures}."
-        )
+    if model_type == CategoryEnum.UNKNOWN:
+        # 服务端架构表可能落后于工作节点运行时版本；部署阶段再验证后端支持。
+        model_type = CategoryEnum.LLM
 
     return set_model_categories(model, model_type)
 

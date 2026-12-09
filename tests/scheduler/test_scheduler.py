@@ -292,9 +292,10 @@ async def test_evaluate_pretrained_config(config):
         backend_parameters=[],
     )
 
-    # Model architecture not supported, should raise ValueError
-    with pytest.raises(ValueError, match="Not a supported model"):
-        await evaluate_pretrained_config(t5)
+    # 未登记架构也应完成通用分类，实际后端兼容性由部署阶段验证。
+    t5.categories = []
+    await evaluate_pretrained_config(t5)
+    assert t5.categories == [CategoryEnum.LLM]
 
     qwen = new_model(
         1,
@@ -308,3 +309,36 @@ async def test_evaluate_pretrained_config(config):
     # Model architecture supported, should not raise ValueError
     await evaluate_pretrained_config(qwen)
     assert qwen.categories == [CategoryEnum.LLM]
+
+
+@pytest.mark.asyncio
+async def test_unknown_architecture_uses_generic_llm_classification(monkeypatch):
+    model = new_model(
+        1,
+        "future-model",
+        1,
+        huggingface_repo_id="org/future-model",
+        backend=BackendEnum.VLLM,
+        backend_parameters=[],
+        categories=[],
+    )
+    calls = []
+
+    async def get_config_with_unknown_architecture(func, *, timeout, model):
+        calls.append((timeout, model))
+        return SimpleNamespace(architectures=["FutureMultimodalForGeneration"])
+
+    monkeypatch.setattr(
+        scheduler_module,
+        "get_vllm_override_architectures",
+        lambda _: [],
+    )
+    monkeypatch.setattr(
+        scheduler_module, "run_in_thread", get_config_with_unknown_architecture
+    )
+
+    await evaluate_pretrained_config(model)
+
+    assert model.categories == [CategoryEnum.LLM]
+    assert calls == [(scheduler_module.PRETRAINED_CONFIG_TIMEOUT, model)]
+    assert scheduler_module.PRETRAINED_CONFIG_TIMEOUT == 120

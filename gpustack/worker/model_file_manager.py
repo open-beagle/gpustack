@@ -642,6 +642,7 @@ class ModelFileDownloadTask:
         self._file_line_mapping = {}
         # Dict[tqdm_id, {'last_update_time': float, 'last_progress': float}]
         self._file_progress_tracking = {}
+        self._byte_progress_by_file = {}
         # Number of header lines in the log file
         self._log_header_lines = 1
 
@@ -660,6 +661,7 @@ class ModelFileDownloadTask:
         self._model_downloaded_size = 0
         self._last_download_update_time = 0
         self._last_downloaded_size = 0
+        self._byte_progress_by_file = {}
 
         self._setup_instance_log_files()
 
@@ -991,9 +993,8 @@ class ModelFileDownloadTask:
             'last_progress': 0.0,
         }
 
-        if hasattr(self, '_model_file_size'):
-            # Resume downloading
-            self._model_downloaded_size += tqdm_instance.n
+        if self._is_byte_progress_bar(tqdm_instance):
+            self._record_byte_progress(tqdm_instance)
 
         # Write initial progress line for this file using ANSI cursor positioning
         file_desc = getattr(tqdm_instance, 'desc', None) or f"File {tqdm_id}"
@@ -1018,17 +1019,14 @@ class ModelFileDownloadTask:
         total_size = tqdm_instance.total
         downloaded_size = tqdm_instance.n
 
-        if hasattr(self, '_model_file_size'):
-            # This is summary for group downloading
-            total_size = self._model_file_size
-            with self._speed_lock:
-                self._model_downloaded_size += n
-                downloaded_size = self._model_downloaded_size
+        if self._is_byte_progress_bar(tqdm_instance):
+            total_size = getattr(self, '_model_file_size', total_size)
+            downloaded_size = self._record_byte_progress(tqdm_instance)
 
         try:
-            # Update overall progress
-            progress = round((downloaded_size / total_size) * 100, 2)
-            self._update_progress_func(progress)
+            if self._is_byte_progress_bar(tqdm_instance) and total_size:
+                progress = min(round((downloaded_size / total_size) * 100, 2), 100)
+                self._update_progress_func(progress)
 
             # Update individual file progress using ANSI cursor positioning
             current_time = time.time()
@@ -1082,6 +1080,28 @@ class ModelFileDownloadTask:
                 f"Download error: {error_msg}", is_error=True
             )
             raise Exception(error_msg)
+
+    @staticmethod
+    def _is_byte_progress_bar(tqdm_instance):
+        return str(getattr(tqdm_instance, "unit", "")).lower() in {
+            "b",
+            "byte",
+            "bytes",
+        }
+
+    def _record_byte_progress(self, tqdm_instance):
+        description = getattr(tqdm_instance, "desc", None)
+        key = (
+            description or getattr(tqdm_instance, "_gpustack_id", None),
+            tqdm_instance.total,
+        )
+        current = max(0, int(tqdm_instance.n))
+        with self._speed_lock:
+            previous = self._byte_progress_by_file.get(key, 0)
+            if current > previous:
+                self._model_downloaded_size += current - previous
+                self._byte_progress_by_file[key] = current
+            return self._model_downloaded_size
 
     def _write_progress_with_cursor_positioning(
         self, line_number: int, message: str, tqdm_id: int
