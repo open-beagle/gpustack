@@ -1,4 +1,5 @@
 import asyncio
+import copy
 from datetime import datetime, timedelta, timezone
 import importlib
 import json
@@ -8,10 +9,10 @@ from typing import Any, AsyncGenerator, Callable, List, Optional, Union, Tuple
 
 from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel
-from sqlalchemy import func
+from sqlalchemy import func, inspect as sa_inspect
 from sqlmodel import SQLModel, and_, asc, col, desc, or_, select
 from sqlmodel.ext.asyncio.session import AsyncSession
-from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.exc import IntegrityError, InvalidRequestError, OperationalError
 from sqlalchemy.orm.exc import FlushError
 from sqlalchemy.ext.asyncio import AsyncEngine
 from gpustack.schemas.common import PaginatedList, Pagination
@@ -213,7 +214,9 @@ class ActiveRecordMixin:
         if isinstance(source, SQLModel):
             return cls.model_validate(source, update=update)
         if isinstance(source, BaseModel):
-            return cls.model_validate(source.model_dump(exclude_unset=True), update=update)
+            return cls.model_validate(
+                source.model_dump(exclude_unset=True), update=update
+            )
         if isinstance(source, dict):
             return cls.parse_obj(source, update=update)
         return None
@@ -307,16 +310,46 @@ class ActiveRecordMixin:
     async def delete(self, session: AsyncSession):
         """Delete the object from the database."""
 
-        if self._has_cascade_delete():
-            if hasattr(self, "deleted_at"):
-                # timestamp is stored without timezone in db
-                self.deleted_at = datetime.now(timezone.utc).replace(tzinfo=None)
-                await self.save(session)
-            await self._handle_cascade_delete(session)
+        record = self
+        record_state = sa_inspect(record)
+        if record_state.detached:
+            if not record_state.identity:
+                return
+            record = await session.get(record.__class__, record_state.identity)
+            if record is None:
+                return
 
-        await session.delete(self)
+        if record._has_cascade_delete():
+            if hasattr(record, "deleted_at"):
+                # timestamp is stored without timezone in db
+                record.deleted_at = datetime.now(timezone.utc).replace(tzinfo=None)
+                await record.save(session)
+            await record._handle_cascade_delete(session)
+
+        column_keys = [column.key for column in record.__mapper__.column_attrs]
+        try:
+            await session.refresh(record, attribute_names=column_keys)
+        except InvalidRequestError as exc:
+            if not str(exc).startswith("Could not refresh instance"):
+                raise
+            record_identity = sa_inspect(record).identity
+            if not record_identity:
+                raise
+            await session.rollback()
+            if sa_inspect(record).session is session:
+                session.expunge(record)
+            if await session.get(record.__class__, record_identity) is None:
+                return
+            raise
+        snapshot_values = {
+            column_key: copy.deepcopy(getattr(record, column_key))
+            for column_key in column_keys
+        }
+        event_snapshot = record.__class__.model_validate(snapshot_values)
+        event_snapshot.__dict__.update(snapshot_values)
+        await session.delete(record)
         await session.commit()
-        await self._publish_event(EventType.DELETED, self)
+        await record._publish_event(EventType.DELETED, event_snapshot)
 
     async def _handle_cascade_delete(self, session: AsyncSession):
         """Handle cascading deletes for all defined relationships."""
@@ -355,8 +388,6 @@ class ActiveRecordMixin:
     @classmethod
     async def _publish_event(cls, event_type: str, data: Any):
         try:
-            if hasattr(data, "model_copy") and not cls._is_orm_instance(data):
-                data = data.model_copy(deep=True)
             await event_bus.publish(
                 cls.__name__.lower(), Event(type=event_type, data=data)
             )
@@ -364,13 +395,24 @@ class ActiveRecordMixin:
             logger.error(f"Failed to publish event: {e}")
 
     @classmethod
-    async def subscribe(cls, engine: AsyncEngine) -> AsyncGenerator[Event, None]:
+    async def subscribe(
+        cls, engine: AsyncEngine, public_snapshot: bool = False
+    ) -> AsyncGenerator[Event, None]:
         async with AsyncSession(engine) as session:
             items = await cls.all(session)
             for item in items:
-                yield Event(type=EventType.CREATED, data=item)
+                if public_snapshot:
+                    snapshot = cls._convert_to_public_class(item)
+                    if isinstance(snapshot, dict):
+                        logger.error("Skipping invalid initial %s event", cls.__name__)
+                        continue
+                    yield Event(type=EventType.CREATED, data=snapshot)
+                else:
+                    yield Event(type=EventType.CREATED, data=item)
 
-        subscriber = event_bus.subscribe(cls.__name__.lower())
+        subscriber = event_bus.subscribe(
+            cls.__name__.lower(), public_snapshot=public_snapshot
+        )
         heartbeat_interval = timedelta(seconds=15)
         last_event_time = datetime.now(timezone.utc)
 
@@ -401,7 +443,7 @@ class ActiveRecordMixin:
     ) -> AsyncGenerator[str, None]:
         """Stream events matching the given criteria as JSON strings."""
         try:
-            async for event in cls.subscribe(engine):
+            async for event in cls.subscribe(engine, public_snapshot=True):
                 if event.type == EventType.HEARTBEAT:
                     yield "\n\n"
                     continue
@@ -484,6 +526,15 @@ class ActiveRecordMixin:
                 if key.startswith("_"):
                     continue
                 source.setdefault(key, value)
+
+        mapper = getattr(data, "__mapper__", None)
+        if mapper is not None:
+            for column in mapper.column_attrs:
+                if column.key in source:
+                    continue
+                value = cls._safe_event_value(data, column.key, None)
+                if value is not None:
+                    source[column.key] = value
 
         class_module = importlib.import_module(cls.__module__)
         public_class = getattr(class_module, f"{cls.__name__}Public", None)

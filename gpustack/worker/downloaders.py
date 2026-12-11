@@ -4,8 +4,12 @@ import logging
 import os
 import re
 import fnmatch
+import shutil
+from concurrent.futures import ThreadPoolExecutor
 from filelock import SoftFileLock
+from minio.error import S3Error
 import requests
+from urllib3.exceptions import HTTPError as Urllib3HTTPError
 from typing import List, Optional, Tuple, Union
 from pathlib import Path
 from tqdm import tqdm
@@ -13,9 +17,13 @@ from tqdm.contrib.concurrent import thread_map
 
 from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 from modelscope.hub.api import HubApi
+from modelscope_hub.api import HubApi as ModelScopeHubApi
+from modelscope_hub.errors import NotExistError as ModelScopeHubNotExistError
 from modelscope.hub.snapshot_download import (
     snapshot_download as modelscope_snapshot_download,
 )
+from modelscope.hub.errors import NotExistError as ModelScopeNotExistError
+from modelscope.hub.file_download import model_file_download
 from modelscope.hub.utils.utils import model_id_to_group_owner_name
 import base64
 import random
@@ -29,11 +37,35 @@ from gpustack.schemas.models import Model, ModelSource, SourceEnum, get_mmproj_f
 from gpustack.utils import file
 from gpustack.utils.hub import (
     match_hugging_face_files,
+    match_repo_file_path,
     match_model_scope_file_paths,
+    prefer_same_parent_paths,
     FileEntry,
 )
 from gpustack.worker.downloader_s3 import S3Downloader
 from gpustack.config.config import Config
+from gpustack.worker.model_preheat.identity import (
+    ModelPreheatIdentity,
+    ModelPreheatIdentityError,
+    decode_path,
+    ollama_model_filename,
+)
+from gpustack.worker.model_preheat.ollama_artifact import install_ollama_artifact
+from gpustack.worker.model_preheat.s3_client import (
+    ModelPreheatCanceled,
+    ModelPreheatS3Client,
+    ModelPreheatS3Conflict,
+    ModelPreheatS3ManifestError,
+)
+from gpustack.server.model_preheat_revision import (
+    is_modelscope_commit_revision,
+    is_modelscope_git_metadata_path,
+    is_modelscope_filelist_revision,
+    modelscope_file_selected,
+    modelscope_filelist_revision,
+    modelscope_patterns_select_git_metadata,
+    modelscope_upstream_revision,
+)
 
 logger = logging.getLogger(__name__)
 S3_PROFILE_CENTER = "center"
@@ -47,6 +79,30 @@ def _env_int(name: str, default: int, minimum: int = 1) -> int:
     except ValueError:
         logger.warning("Invalid integer value for %s, using default %s", name, default)
         return default
+
+
+def _safe_path_part(value: str) -> bool:
+    return (
+        bool(value)
+        and value not in {".", ".."}
+        and "/" not in value
+        and "\\" not in value
+        and not any(ord(char) < 32 or ord(char) == 127 for char in value)
+    )
+
+
+def _validate_model_id(model_id: str) -> tuple[str, str]:
+    parts = model_id.split("/")
+    if len(parts) != 2 or any(not _safe_path_part(part) for part in parts):
+        raise ValueError("invalid_model_id")
+    return parts[0], parts[1]
+
+
+def _model_object_prefix(root_prefix: str, model_id: str) -> str:
+    organization, model_name = _validate_model_id(model_id)
+    root = root_prefix.strip("/")
+    path = f"{organization}/{model_name}/"
+    return f"{root}/{path}" if root else path
 
 
 def init_s3_client(cfg: Config):
@@ -107,7 +163,22 @@ def download_model(
     ollama_library_base_url: Optional[str] = None,
     huggingface_token: Optional[str] = None,
     cfg: Config = None,
+    execution=None,
 ) -> List[str]:
+    if execution is not None and execution.source in {
+        "huggingface",
+        "modelscope",
+        "ollama_library",
+    }:
+        return download_model_with_execution(
+            model,
+            execution,
+            local_dir=local_dir,
+            cache_dir=cache_dir,
+            huggingface_token=huggingface_token,
+            ollama_library_base_url=ollama_library_base_url,
+            cfg=cfg,
+        )
     if model.source == SourceEnum.HUGGING_FACE:
         return HfDownloader.download(
             repo_id=model.huggingface_repo_id,
@@ -145,22 +216,561 @@ def download_model(
             return file.get_sharded_file_paths(model.local_path)
 
 
+def download_model_with_execution(
+    model: ModelSource,
+    execution,
+    *,
+    local_dir: Optional[str],
+    cache_dir: str,
+    huggingface_token: Optional[str],
+    ollama_library_base_url: Optional[str],
+    cfg: Config,
+) -> List[str]:
+    """严格执行领取时固定的 S3 命中或公共源回源决策。"""
+    if execution.artifact_id:
+        if execution.profile is None or not execution.manifest_path:
+            raise ValueError("s3_execution_profile_missing")
+        try:
+            return _download_execution_artifact(execution, local_dir, cache_dir)
+        except Exception as exc:
+            if not (
+                execution.source == "ollama_library"
+                and execution.source_fallback_enabled
+                and _ollama_s3_failure_allows_fallback(exc)
+            ):
+                raise
+            return _download_ollama_from_registry(
+                model,
+                local_dir=local_dir,
+                cache_dir=cache_dir,
+                ollama_library_base_url=ollama_library_base_url,
+            )
+    if not execution.source_fallback_enabled:
+        raise ValueError("model_artifact_not_found")
+
+    if execution.source == "huggingface":
+        return HfDownloader.download(
+            repo_id=model.huggingface_repo_id,
+            filename=model.huggingface_filename,
+            extra_filename=get_mmproj_filename(model),
+            token=huggingface_token,
+            local_dir=local_dir,
+            cache_dir=os.path.join(cache_dir, "huggingface"),
+            revision=execution.resolved_revision,
+        )
+    if execution.source == "ollama_library":
+        return _download_ollama_from_registry(
+            model,
+            local_dir=local_dir,
+            cache_dir=cache_dir,
+            ollama_library_base_url=ollama_library_base_url,
+        )
+    expected_revision = execution.resolved_revision
+    upstream_revision = modelscope_upstream_revision(
+        expected_revision, execution.requested_revision
+    )
+    _verify_modelscope_filelist_revision(
+        model.model_scope_model_id,
+        upstream_revision,
+        expected_revision,
+        execution.include_patterns,
+        execution.exclude_patterns,
+    )
+    result = ModelScopeDownloader.download(
+        model_id=model.model_scope_model_id,
+        file_path=model.model_scope_file_path,
+        extra_file_path=get_mmproj_filename(model),
+        local_dir=local_dir,
+        cache_dir=os.path.join(cache_dir, "model_scope"),
+        cfg=None,
+        revision=upstream_revision,
+    )
+    _verify_modelscope_filelist_revision(
+        model.model_scope_model_id,
+        upstream_revision,
+        expected_revision,
+        execution.include_patterns,
+        execution.exclude_patterns,
+    )
+    return result
+
+
+def _download_execution_artifact(execution, local_dir, cache_dir) -> List[str]:
+    profile = execution.profile
+    client = ModelPreheatS3Client.from_minio(
+        endpoint=profile.endpoint,
+        access_key=profile.access_key,
+        secret_key=profile.secret_key,
+        secure=bool(profile.tls_enabled),
+        tls_verify=bool(profile.tls_verify),
+        region=profile.region or None,
+        use_virtual_hosted_style=profile.use_virtual_hosted_style,
+    )
+    manifest = client.read_artifact_manifest_path(
+        profile.bucket, execution.manifest_path
+    )
+    if manifest is None:
+        raise ModelPreheatS3ManifestError("s3_manifest_missing")
+    if (
+        manifest.artifact_id != execution.artifact_id
+        or manifest.identity.source != execution.source
+        or decode_path(manifest.identity.model_path) != execution.model_id
+        or decode_path(manifest.identity.revision_path) != execution.resolved_revision
+        or client.artifact_manifest_object(profile.prefix, manifest)
+        != execution.manifest_path
+    ):
+        raise ModelPreheatS3ManifestError("s3_manifest_invalid")
+
+    if execution.source == "ollama_library":
+        return _download_ollama_execution_artifact(
+            client, manifest, execution, local_dir, cache_dir
+        )
+
+    group, name = model_id_to_group_owner_name(execution.model_id)
+    source_cache = "huggingface" if execution.source == "huggingface" else "model_scope"
+    target_root = Path(local_dir or Path(cache_dir) / source_cache / group / name)
+    lock_path = Path(cache_dir) / source_cache / group / f"{name}.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with SoftFileLock(str(lock_path)):
+        downloaded_paths = []
+        for manifest_file in manifest.files:
+            target = target_root / decode_path(manifest_file.path)
+            resolved_target = target.resolve(strict=False)
+            resolved_root = target_root.resolve(strict=False)
+            if resolved_root not in resolved_target.parents:
+                raise ModelPreheatS3ManifestError("s3_manifest_invalid")
+            client.download_artifact_file(
+                profile.bucket,
+                profile.prefix,
+                manifest,
+                manifest_file,
+                target,
+            )
+            downloaded_paths.append(str(target))
+    return [str(target_root)] if not execution.include_patterns else downloaded_paths
+
+
+_S3_AUTH_ERROR_MARKERS = {
+    "accessdenied",
+    "auth",
+    "credential",
+    "forbidden",
+    "invalidaccesskey",
+    "invalidkey",
+    "security",
+    "signature",
+    "token",
+    "unauthorized",
+}
+
+
+def _ollama_s3_failure_allows_fallback(exc: Exception) -> bool:
+    if isinstance(exc, (ModelPreheatCanceled, ModelPreheatIdentityError)):
+        return False
+    if _http_error_status(exc) in {401, 403}:
+        return False
+    if isinstance(exc, S3Error):
+        normalized_code = re.sub(r"[^a-z0-9]", "", (exc.code or "").lower())
+        if any(marker in normalized_code for marker in _S3_AUTH_ERROR_MARKERS):
+            return False
+        return True
+    return isinstance(
+        exc,
+        (
+            ModelPreheatS3ManifestError,
+            ModelPreheatS3Conflict,
+            requests.RequestException,
+            Urllib3HTTPError,
+            TimeoutError,
+        ),
+    )
+
+
+def _http_error_status(exc: Exception) -> int | None:
+    response = getattr(exc, "response", None)
+    for candidate in (exc, response):
+        if candidate is None:
+            continue
+        status = getattr(candidate, "status_code", None)
+        if status is None:
+            status = getattr(candidate, "status", None)
+        if isinstance(status, int):
+            return status
+    return None
+
+
+def _download_ollama_from_registry(
+    model,
+    *,
+    local_dir,
+    cache_dir,
+    ollama_library_base_url,
+) -> List[str]:
+    return OllamaLibraryDownloader(registry_url=ollama_library_base_url).download(
+        model_name=model.ollama_library_model_name,
+        local_dir=local_dir,
+        cache_dir=os.path.join(cache_dir, "ollama"),
+    )
+
+
+def _download_ollama_execution_artifact(
+    client, manifest, execution, local_dir, cache_dir
+) -> List[str]:
+    target_root = Path(local_dir or Path(cache_dir) / "ollama")
+    target = install_ollama_artifact(
+        client,
+        manifest,
+        bucket=execution.profile.bucket,
+        prefix=execution.profile.prefix,
+        target_root=target_root,
+        model_id=execution.model_id,
+    )
+    return [str(target)]
+
+
+def download_resolved_revision_to_staging(
+    identity: ModelPreheatIdentity,
+    staging_dir: str | os.PathLike[str],
+    token: Optional[str] = None,
+    *,
+    exclude_patterns: Optional[list[str] | tuple[str, ...]] = None,
+    cancel_check=None,
+    progress_callback=None,
+    private_cache_dir: str | os.PathLike[str] | None = None,
+) -> str:
+    """将固定 revision 下载到预热 staging，不读取 worker-local-S3 配置。"""
+    destination = Path(staging_dir)
+    destination.mkdir(parents=True, exist_ok=True)
+    model_id = decode_path(identity.model_path)
+    resolved_revision = decode_path(identity.revision_path)
+    revision = resolved_revision
+    patterns = [decode_path(pattern) for pattern in identity.file_patterns]
+    ignored_patterns = list(exclude_patterns or [])
+
+    if identity.source == "huggingface":
+        if cancel_check is None and progress_callback is None:
+            snapshot_download(
+                repo_id=model_id,
+                revision=revision,
+                token=token,
+                local_dir=str(destination),
+                allow_patterns=patterns or None,
+                ignore_patterns=ignored_patterns or None,
+            )
+            shutil.rmtree(destination / ".cache", ignore_errors=True)
+            return str(destination)
+        tree = HfApi().list_repo_tree(
+            model_id,
+            recursive=True,
+            expand=True,
+            revision=revision,
+            token=token,
+        )
+        files = sorted(
+            (item.path, int(item.size or 0))
+            for item in tree
+            if getattr(item, "size", None) is not None
+            and _preheat_file_selected(item.path, patterns, ignored_patterns)
+        )
+        _download_preheat_files(
+            files,
+            lambda path: hf_hub_download(
+                repo_id=model_id,
+                filename=path,
+                revision=revision,
+                token=token,
+                local_dir=str(destination),
+            ),
+            cancel_check,
+            progress_callback,
+        )
+        shutil.rmtree(destination / ".cache", ignore_errors=True)
+        return str(destination)
+    if identity.source == "modelscope":
+        revision = modelscope_upstream_revision(
+            revision,
+            identity.requested_revision,
+        )
+        _verify_modelscope_filelist_revision(
+            model_id,
+            revision,
+            resolved_revision,
+            patterns,
+            ignored_patterns,
+        )
+        modelscope_ignore_patterns = _modelscope_download_ignore_patterns(
+            patterns, ignored_patterns
+        )
+        if cancel_check is None and progress_callback is None:
+            _download_modelscope_snapshot(
+                model_id=model_id,
+                revision=revision,
+                local_dir=str(destination),
+                allow_patterns=patterns or None,
+                ignore_patterns=modelscope_ignore_patterns or None,
+                max_workers=ModelScopeDownloader._max_workers,
+            )
+            _verify_modelscope_filelist_revision(
+                model_id,
+                revision,
+                resolved_revision,
+                patterns,
+                ignored_patterns,
+            )
+            return str(destination)
+        file_info = {
+            path: item
+            for item in ModelScopeHubApi().list_repo_files(
+                model_id,
+                "model",
+                revision=revision,
+                recursive=True,
+            )
+            for path, row_type, size in [_modelscope_preheat_file_info(item)]
+            if _modelscope_preheat_download_selected(
+                path, row_type, patterns, ignored_patterns
+            )
+        }
+        files = sorted(
+            (path, int(_modelscope_preheat_file_info(item)[2] or 0))
+            for path, item in file_info.items()
+        )
+        _download_preheat_files(
+            files,
+            lambda path: _download_modelscope_preheat_file(
+                model_id,
+                path,
+                revision,
+                destination,
+                file_info=file_info[path],
+            ),
+            cancel_check,
+            progress_callback,
+        )
+        _verify_modelscope_filelist_revision(
+            model_id,
+            revision,
+            resolved_revision,
+            patterns,
+            ignored_patterns,
+        )
+        return str(destination)
+    if identity.source == "ollama_library":
+        # Ollama Registry 只产出一个模型 blob；文件名必须与原子安装器契约一致。
+        if patterns or ignored_patterns:
+            raise ValueError("ollama_patterns_unsupported")
+        OllamaLibraryDownloader().download(
+            model_name=model_id,
+            local_dir=str(destination),
+            cache_dir=str(private_cache_dir or destination.parent / ".ollama-auth"),
+        )
+        return str(destination)
+    raise ValueError("unsupported_preheat_source")
+
+
+def _verify_modelscope_filelist_revision(
+    model_id,
+    upstream_revision,
+    expected,
+    include_patterns=(),
+    exclude_patterns=(),
+):
+    if not is_modelscope_filelist_revision(expected):
+        return
+    current = modelscope_filelist_revision(
+        ModelScopeHubApi().list_repo_files(
+            model_id,
+            "model",
+            revision=upstream_revision,
+            recursive=True,
+        ),
+        include_patterns=include_patterns,
+        exclude_patterns=exclude_patterns,
+    )
+    if current != expected:
+        raise ValueError("modelscope_revision_changed")
+
+
+def _modelscope_download_ignore_patterns(patterns, ignored_patterns):
+    ignored = list(ignored_patterns or [])
+    if modelscope_patterns_select_git_metadata(patterns):
+        return ignored
+    for name in (".gitattributes", ".gitignore", ".gitmodules"):
+        ignored.extend((name, f"**/{name}"))
+    return ignored
+
+
+def _modelscope_preheat_file_info(item):
+    if isinstance(item, dict):
+        return (
+            item.get("path") or item.get("Path"),
+            item.get("type") or item.get("Type"),
+            item.get("size", item.get("Size", 0)),
+        )
+    return (
+        getattr(item, "path", None),
+        getattr(item, "type", None),
+        getattr(item, "size", 0),
+    )
+
+
+def _modelscope_preheat_download_selected(path, row_type, patterns, ignored_patterns):
+    if row_type == "tree":
+        return False
+    return modelscope_file_selected(path, patterns, ignored_patterns)
+
+
+def _preheat_file_selected(path, patterns, ignored_patterns):
+    if not path:
+        return False
+    included = not patterns or any(
+        fnmatch.fnmatch(path, pattern) for pattern in patterns
+    )
+    excluded = any(fnmatch.fnmatch(path, pattern) for pattern in ignored_patterns)
+    return included and not excluded
+
+
+def _download_modelscope_preheat_file(
+    model_id, path, revision, destination, *, file_info=None
+):
+    try:
+        if is_modelscope_commit_revision(revision):
+            return _download_modelscope_commit_file(
+                ModelScopeHubApi(), model_id, path, revision, destination, file_info
+            )
+        return model_file_download(
+            model_id=model_id,
+            file_path=path,
+            revision=revision,
+            local_dir=str(destination),
+        )
+    except (ModelScopeNotExistError, ModelScopeHubNotExistError):
+        if is_modelscope_git_metadata_path(path):
+            logger.info("Skip missing ModelScope git metadata file: %s", path)
+            return False
+        raise
+
+
+def _download_modelscope_commit_file(
+    api, model_id, path, revision, destination, file_info, *, cache_dir=None
+):
+    digest = (
+        file_info.get("Sha256") or file_info.get("blob_id")
+        if isinstance(file_info, dict)
+        else getattr(file_info, "blob_id", None)
+    )
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+        digest = None
+    return str(
+        api.download_file(
+            model_id,
+            "model",
+            path,
+            revision=revision,
+            local_dir=str(destination),
+            cache_dir=cache_dir,
+            expected_sha256=digest,
+            # 没有 SHA256 时不能直接复用 local_dir 中其他 revision 的同名文件。
+            force=digest is None,
+        )
+    )
+
+
+def _download_modelscope_snapshot(**kwargs):
+    # 旧 SDK 只接受分支或标签名，会在请求前错误拒绝服务端支持的 commit SHA。
+    if not is_modelscope_commit_revision(kwargs.get("revision")):
+        return modelscope_snapshot_download(**kwargs)
+    api = ModelScopeHubApi()
+    files = api.list_repo_files(
+        kwargs["model_id"], "model", revision=kwargs["revision"], recursive=True
+    )
+    selected = [
+        item
+        for item in files
+        for path, row_type, _ in [_modelscope_preheat_file_info(item)]
+        if _modelscope_preheat_download_selected(
+            path,
+            row_type,
+            kwargs.get("allow_patterns") or (),
+            kwargs.get("ignore_patterns") or (),
+        )
+    ]
+
+    def download_file(item):
+        path, _, _ = _modelscope_preheat_file_info(item)
+        # download_repo 只记录单文件错误，不能据此将不完整快照报告为成功。
+        return _download_modelscope_commit_file(
+            api,
+            kwargs["model_id"],
+            path,
+            kwargs["revision"],
+            kwargs["local_dir"],
+            item,
+            cache_dir=kwargs.get("cache_dir"),
+        )
+
+    # 只保留 SDK 的字节进度，避免额外的文件计数进度被任务当作已下载字节。
+    with ThreadPoolExecutor(
+        max_workers=kwargs.get("max_workers") or ModelScopeDownloader._max_workers
+    ) as pool:
+        list(pool.map(download_file, selected))
+    return str(kwargs["local_dir"])
+
+
+def _download_preheat_files(files, download_file, cancel_check, progress_callback):
+    from gpustack.worker.model_preheat.s3_client import ModelPreheatCanceled
+
+    completed = []
+    downloaded_size = 0
+    total_size = sum(size for _, size in files)
+    for path, size in files:
+        if cancel_check is not None and cancel_check():
+            raise ModelPreheatCanceled("model_preheat_canceled")
+        if download_file(path) is False:
+            continue
+        completed.append(path)
+        downloaded_size += size
+        if progress_callback is not None:
+            progress_callback(tuple(completed), downloaded_size, total_size)
+
+
+def preheat_model_target_dir(
+    cache_dir: str | os.PathLike[str], identity: ModelPreheatIdentity
+) -> Path:
+    source_dir = {
+        "huggingface": "huggingface",
+        "modelscope": "model_scope",
+        "ollama_library": "ollama",
+    }.get(identity.source)
+    if source_dir is None:
+        raise ValueError("unsupported_preheat_source")
+    if identity.source == "ollama_library":
+        return Path(cache_dir) / source_dir
+    group_or_owner, name = model_id_to_group_owner_name(
+        decode_path(identity.model_path)
+    )
+    return Path(cache_dir) / source_dir / group_or_owner / name
+
+
 def get_model_file_info(
     model: Model,
     huggingface_token: Optional[str] = None,
     cache_dir: Optional[str] = None,
     ollama_library_base_url: Optional[str] = None,
     cfg: Config = None,
+    revision: Optional[str] = None,
 ) -> List[FileEntry]:
     if model.source == SourceEnum.HUGGING_FACE:
         return HfDownloader.get_model_file_info(
             model=model,
             token=huggingface_token,
+            revision=revision,
         )
     elif model.source == SourceEnum.MODEL_SCOPE:
         return ModelScopeDownloader.get_model_file_info(
             model=model,
             cfg=cfg,
+            revision=revision,
         )
     elif model.source == SourceEnum.OLLAMA_LIBRARY:
         ollama_downloader = OllamaLibraryDownloader(
@@ -188,12 +798,18 @@ def get_model_file_info(
 class HfDownloader:
     # _registry_url = "https://huggingface.co"
     _registry_url = "https://hf-mirror.com"
-    
+
     @classmethod
-    def get_model_file_info(cls, model: Model, token: Optional[str]) -> List[FileEntry]:
+    def get_model_file_info(
+        cls, model: Model, token: Optional[str], revision: Optional[str] = None
+    ) -> List[FileEntry]:
 
         api = HfApi(token=token)
-        repo_info = api.repo_info(model.huggingface_repo_id, files_metadata=True)
+        repo_info = api.repo_info(
+            model.huggingface_repo_id,
+            revision=revision,
+            files_metadata=True,
+        )
         file_list = [FileEntry(f.rfilename, f.size) for f in repo_info.siblings]
         return file_list
 
@@ -207,6 +823,7 @@ class HfDownloader:
         local_dir: Optional[Union[str, os.PathLike[str]]] = None,
         cache_dir: Optional[Union[str, os.PathLike[str]]] = None,
         max_workers: int = 8,
+        revision: Optional[str] = None,
     ) -> List[str]:
         """Download a model from the Hugging Face Hub.
 
@@ -244,12 +861,14 @@ class HfDownloader:
                     token=token,
                     local_dir=local_dir,
                     extra_filename=extra_filename,
+                    revision=revision,
                 )
 
             snapshot_download(
                 repo_id=repo_id,
                 token=token,
                 local_dir=local_dir,
+                revision=revision,
             )
             return [local_dir]
 
@@ -262,6 +881,7 @@ class HfDownloader:
         local_dir: Optional[Union[str, os.PathLike[str]]] = None,
         max_workers: int = 8,
         extra_filename: Optional[str] = None,
+        revision: Optional[str] = None,
     ) -> List[str]:
         """Download a model from the Hugging Face Hub.
         Args:
@@ -274,9 +894,20 @@ class HfDownloader:
             The path to the downloaded model.
         """
 
-        matching_files = match_hugging_face_files(
-            repo_id, filename, extra_filename, token
-        )
+        if revision:
+            repo_files = HfApi(token=token).list_repo_files(
+                repo_id=repo_id, revision=revision
+            )
+            matching_files = [
+                path
+                for path in repo_files
+                if fnmatch.fnmatch(path, filename)
+                or (extra_filename and fnmatch.fnmatch(path, extra_filename))
+            ]
+        else:
+            matching_files = match_hugging_face_files(
+                repo_id, filename, extra_filename, token
+            )
 
         if len(matching_files) == 0:
             raise ValueError(f"No file found in {repo_id} that match {filename}")
@@ -299,6 +930,7 @@ class HfDownloader:
                 token=token,
                 subfolder=subfolder,
                 local_dir=local_dir,
+                revision=revision,
             )
             downloaded_files.append(downloaded_file)
 
@@ -394,7 +1026,7 @@ class OllamaLibraryDownloader:
         local_dir: Optional[str] = None,
         cache_dir: Optional[str] = None,
     ) -> List[str]:
-        sanitized_filename = re.sub(r"[^a-zA-Z0-9]", "_", model_name)
+        sanitized_filename = ollama_model_filename(model_name)
 
         if cache_dir is None:
             cache_dir = self._default_cache_dir
@@ -629,7 +1261,12 @@ class ModelScopeDownloader:
     )
 
     @classmethod
-    def get_model_file_info(cls, model: Model, cfg: Config = None) -> List[FileEntry]:
+    def get_model_file_info(
+        cls,
+        model: Model,
+        cfg: Config = None,
+        revision: Optional[str] = None,
+    ) -> List[FileEntry]:
         if cls._use_local_s3_cache(cfg):
             s3_path = cls._local_modelscope_s3_path(model.model_scope_model_id, cfg)
             strip_prefix = cls._local_modelscope_model_strip_prefix(s3_path)
@@ -640,28 +1277,28 @@ class ModelScopeDownloader:
             )
             if file_list:
                 return file_list
-            if not cfg.worker_local_s3_modelscope_fallback:
-                raise ValueError(
-                    f"ModelScope local S3 cache not found for {model.model_scope_model_id}"
-                )
-            logger.info("Fallback to public ModelScope file list is enabled")
+            raise ValueError(
+                f"ModelScope local S3 cache not found for {model.model_scope_model_id}"
+            )
 
         api = HubApi()
-        repo_files = api.get_model_files(model.model_scope_model_id, recursive=True)
+        repo_files = api.get_model_files(
+            model.model_scope_model_id, revision=revision, recursive=True
+        )
         file_list = [FileEntry(f.get("Path"), f.get("Size")) for f in repo_files]
         return file_list
 
     @classmethod
     def _use_local_s3_cache(cls, cfg: Config) -> bool:
         return bool(
-            cfg
-            and cfg.worker_local_s3_host
-            and cfg.worker_local_s3_modelscope_prefix
+            cfg and cfg.worker_local_s3_host and cfg.worker_local_s3_modelscope_prefix
         )
 
     @classmethod
     def _local_modelscope_s3_path(cls, model_id: str, cfg: Config) -> str:
-        return f"{cfg.worker_local_s3_modelscope_prefix.rstrip('/')}/{model_id}"
+        return _model_object_prefix(
+            cfg.worker_local_s3_modelscope_prefix, model_id
+        ).rstrip("/")
 
     @classmethod
     def _local_modelscope_model_strip_prefix(cls, s3_path: str) -> str:
@@ -678,11 +1315,11 @@ class ModelScopeDownloader:
     @classmethod
     def check_s3_model_exists(cls, model_id: str, cfg: Config) -> bool:
         """检查本地 S3 是否存在指定的 ModelScope 模型
-        
+
         Args:
             model_id: ModelScope 模型 ID，如 "Qwen/Qwen3.5-35B-A3B-FP8"
             cfg: 配置对象
-            
+
         Returns:
             bool: 模型是否存在
         """
@@ -703,15 +1340,15 @@ class ModelScopeDownloader:
             ):
                 objects.append(obj)
                 break  # 只需要检查是否有文件即可
-            
+
             exists = len(objects) > 0
             if exists:
                 logger.info(f"本地 S3 存在模型: {model_id}")
             else:
                 logger.info(f"本地 S3 不存在模型: {model_id}")
-            
+
             return exists
-            
+
         except Exception as e:
             logger.warning(f"检查本地 S3 模型存在性失败: {e}")
             return False
@@ -725,6 +1362,7 @@ class ModelScopeDownloader:
         local_dir: Optional[Union[str, os.PathLike[str]]] = None,
         cache_dir: Optional[Union[str, os.PathLike[str]]] = None,
         cfg: Config = None,
+        revision: Optional[str] = None,
     ) -> List[str]:
         """Download a model from Model Scope.
 
@@ -746,68 +1384,64 @@ class ModelScopeDownloader:
             logger.info("ModelScope local S3 cache is enabled")
 
             if not cls.check_s3_model_exists(model_id, cfg):
-                if not cfg.worker_local_s3_modelscope_fallback:
-                    raise ValueError(f"ModelScope local S3 cache miss for {model_id}")
-                logger.info("Fallback to public ModelScope download is enabled")
-            else:
-                try:
-                    s3_path = cls._local_modelscope_s3_path(model_id, cfg)
-                    logger.info(f"下载源: {s3_path}")
+                raise ValueError(f"ModelScope local S3 cache miss for {model_id}")
+            try:
+                s3_path = cls._local_modelscope_s3_path(model_id, cfg)
+                logger.info(f"下载源: {s3_path}")
 
-                    local_downloader = get_s3_downloader(cfg, S3_PROFILE_LOCAL)
+                local_downloader = get_s3_downloader(cfg, S3_PROFILE_LOCAL)
 
-                    # 下载到 ModelScope 的 local_dir，保持路径一致
-                    group_or_owner, name = model_id_to_group_owner_name(model_id)
-                    if local_dir is None:
-                        local_dir = os.path.join(cache_dir, group_or_owner, name)
+                # 下载到 ModelScope 的 local_dir，保持路径一致
+                group_or_owner, name = model_id_to_group_owner_name(model_id)
+                if local_dir is None:
+                    local_dir = os.path.join(cache_dir, group_or_owner, name)
 
-                    downloaded_path = local_downloader.download(
-                        s3_path,
-                        cache_dir=cache_dir,
-                        strip_prefix=cls._local_modelscope_cache_strip_prefix(cfg),
-                    )
-                    logger.info(f"从本地 S3 下载成功: {downloaded_path}")
+                downloaded_path = local_downloader.download(
+                    s3_path,
+                    cache_dir=local_dir,
+                    strip_prefix=cls._local_modelscope_model_strip_prefix(s3_path),
+                )
+                logger.info(f"从本地 S3 下载成功: {downloaded_path}")
 
-                    if file_path:
-                        all_files = []
-                        for root, _, files in os.walk(downloaded_path):
-                            for f in files:
-                                rel_path = os.path.relpath(
-                                    os.path.join(root, f), downloaded_path
-                                )
-                                all_files.append(rel_path)
-
-                        matching_files = [
-                            f for f in all_files if fnmatch.fnmatch(f, file_path)
-                        ]
-                        if len(matching_files) == 0:
-                            raise ValueError(
-                                f"No file found in local S3 path that match {file_path}"
+                if file_path:
+                    all_files = []
+                    for root, _, files in os.walk(downloaded_path):
+                        for f in files:
+                            rel_path = os.path.relpath(
+                                os.path.join(root, f), downloaded_path
                             )
+                            all_files.append(rel_path)
 
-                        if extra_file_path:
-                            matching_files.extend(
-                                f
-                                for f in all_files
-                                if fnmatch.fnmatch(f, extra_file_path)
-                                and f not in matching_files
-                            )
+                    matching_files = [
+                        f for f in all_files if match_repo_file_path(f, file_path)
+                    ]
+                    if len(matching_files) == 0:
+                        raise ValueError(
+                            f"No file found in local S3 path that match {file_path}"
+                        )
 
-                        return [
-                            os.path.join(downloaded_path, f) for f in matching_files
+                    if extra_file_path:
+                        extra_files = [
+                            f
+                            for f in all_files
+                            if match_repo_file_path(f, extra_file_path)
+                            and f not in matching_files
                         ]
+                        matching_files.extend(
+                            prefer_same_parent_paths(matching_files, extra_files)
+                        )
 
-                    return [downloaded_path]
+                    return [os.path.join(downloaded_path, f) for f in matching_files]
 
-                except Exception as e:
-                    logger.warning(f"从本地 S3 下载失败: {e}")
-                    if not cfg.worker_local_s3_modelscope_fallback:
-                        raise
-                    logger.info("Fallback to public ModelScope download is enabled")
+                return [downloaded_path]
+
+            except Exception as e:
+                logger.warning(f"从本地 S3 下载失败: {e}")
+                raise
 
         # 从 ModelScope 下载（原有逻辑）
         logger.info(f"从 ModelScope 下载模型: {model_id}")
-        
+
         group_or_owner, name = model_id_to_group_owner_name(model_id)
         lock_filename = os.path.join(cache_dir, group_or_owner, f"{name}.lock")
 
@@ -817,9 +1451,40 @@ class ModelScopeDownloader:
         logger.info(f"Retrieving file lock: {lock_filename}")
         with SoftFileLock(lock_filename):
             if file_path:
-                matching_files = match_model_scope_file_paths(
-                    model_id, file_path, extra_file_path
-                )
+                if revision:
+                    remote_files = ModelScopeHubApi().list_repo_files(
+                        model_id, "model", revision=revision, recursive=True
+                    )
+                    remote_paths = [
+                        item.get("path") or item.get("Path")
+                        if isinstance(item, dict)
+                        else getattr(item, "path", None)
+                        for item in remote_files
+                    ]
+                    remote_paths = [path for path in remote_paths if path]
+                    matching_files = sorted(
+                        path
+                        for path in remote_paths
+                        if match_repo_file_path(path, file_path)
+                    )
+                    if extra_file_path:
+                        extra_files = [
+                            path
+                            for path in remote_paths
+                            if match_repo_file_path(path, extra_file_path)
+                            and path not in matching_files
+                        ]
+                        matching_files.extend(
+                            sorted(
+                                prefer_same_parent_paths(
+                                    matching_files, extra_files
+                                )
+                            )
+                        )
+                else:
+                    matching_files = match_model_scope_file_paths(
+                        model_id, file_path, extra_file_path
+                    )
                 if len(matching_files) == 0:
                     raise ValueError(
                         f"No file found in {model_id} that match {file_path}"
@@ -830,6 +1495,7 @@ class ModelScopeDownloader:
                     local_dir=local_dir,
                     allow_patterns=matching_files,
                     max_workers=cls._max_workers,
+                    revision=revision,
                 )
                 return [os.path.join(model_dir, file) for file in matching_files]
 
@@ -837,6 +1503,7 @@ class ModelScopeDownloader:
                 model_id=model_id,
                 local_dir=local_dir,
                 max_workers=cls._max_workers,
+                revision=revision,
             )
             return [local_dir]
 
@@ -845,7 +1512,7 @@ class ModelScopeDownloader:
         last_error = None
         for attempt in range(cls._download_retries + 1):
             try:
-                return modelscope_snapshot_download(**kwargs)
+                return _download_modelscope_snapshot(**kwargs)
             except Exception as e:
                 last_error = e
                 if attempt >= cls._download_retries:

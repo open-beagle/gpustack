@@ -4,6 +4,8 @@ import random
 import string
 from typing import Any, Dict, List
 import httpx
+from sqlalchemy import inspect
+from sqlalchemy.exc import NoInspectionAvailable
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
@@ -34,6 +36,9 @@ from gpustack.server.services import (
     ModelInstanceService,
     ModelService,
 )
+from gpustack.server.model_file_download_execution_service import (
+    create_model_file_with_download_execution,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +51,17 @@ def safe_event_attr(obj: Any, attr: str, default: str = "<unknown>"):
     except Exception:
         return default
     return value if value is not None else default
+
+
+def event_model_id(obj: Any):
+    data = getattr(obj, "__dict__", {})
+    if isinstance(data, dict) and data.get("id") is not None:
+        return data["id"]
+    try:
+        identity = inspect(obj).identity
+    except NoInspectionAvailable:
+        return None
+    return identity[0] if identity else None
 
 
 class ModelController:
@@ -106,8 +122,10 @@ class ModelInstanceController:
 
         model_instance: ModelInstance = event.data
         model_instance_name = safe_event_attr(model_instance, "name")
+        model_instance_id = event_model_id(model_instance)
         try:
-            async with AsyncSession(self._engine) as session:
+            # 创建文件和同步状态均会提交；异步控制器后续仍需读取关联对象。
+            async with AsyncSession(self._engine, expire_on_commit=False) as session:
                 if event.type == EventType.DELETED:
                     model = await Model.one_by_id(session, model_instance.model_id)
                     if not model:
@@ -117,8 +135,10 @@ class ModelInstanceController:
                     await sync_ready_replicas(session, model)
                     return
 
+                if model_instance_id is None:
+                    return
                 model_instance = await ModelInstance.one_by_id(
-                    session, model_instance.id
+                    session, model_instance_id
                 )
                 if not model_instance:
                     return
@@ -128,7 +148,9 @@ class ModelInstanceController:
                     return
 
                 if model_instance.state == ModelInstanceStateEnum.INITIALIZING:
-                    await ensure_instance_model_file(session, model_instance)
+                    await ensure_instance_model_file(
+                        session, model_instance, self._config
+                    )
 
                 await model.refresh(session)
 
@@ -257,9 +279,7 @@ async def _sync_replicas_locked(
         # placement_override is request-scoped and applies only to instances
         # created in this sync. Existing replicas keep their current placement.
         replica_groups = (
-            placement_override.groups_for_new_replicas()
-            if placement_override
-            else []
+            placement_override.groups_for_new_replicas() if placement_override else []
         )
         for index in range(model.replicas - len(instances)):
             name_prefix = ''.join(
@@ -347,7 +367,9 @@ def specified_scale_down_instances(
     return deleting_instances
 
 
-async def ensure_instance_model_file(session: AsyncSession, instance: ModelInstance):
+async def ensure_instance_model_file(
+    session: AsyncSession, instance: ModelInstance, config: Config = None
+):
     """
     Synchronize the model file of the model instance.
     """
@@ -362,7 +384,9 @@ async def ensure_instance_model_file(session: AsyncSession, instance: ModelInsta
         await sync_instance_files_state(session, instance, existing_model_files)
         return
 
-    model_files = await get_or_create_model_files_for_instance(session, instance)
+    model_files = await get_or_create_model_files_for_instance(
+        session, instance, config
+    )
     for model_file in model_files:
         if model_file.state == ModelFileStateEnum.ERROR:
             # Retry the download
@@ -415,7 +439,7 @@ async def ensure_model_instance_file_links(
 
 
 async def get_or_create_model_files_for_instance(
-    session: AsyncSession, instance: ModelInstance
+    session: AsyncSession, instance: ModelInstance, config: Config = None
 ) -> List[ModelFile]:
     """
     Get or create model files for the given model instance.
@@ -449,7 +473,7 @@ async def get_or_create_model_files_for_instance(
             worker_id=worker_id,
             source_index=instance.model_source_index,
         )
-        await ModelFile.create(session, model_file)
+        await create_model_file_with_download_execution(session, model_file, config)
         logger.info(
             f"Created model file for model instance {instance.name} and worker {worker_id}"
         )
@@ -577,7 +601,7 @@ class WorkerController:
         if not event_worker:
             return
 
-        worker_id = safe_event_attr(event_worker, "id", None)
+        worker_id = event_model_id(event_worker)
         worker_name = safe_event_attr(event_worker, "name", None)
         worker_state = safe_event_attr(event_worker, "state", None)
 
@@ -614,7 +638,13 @@ class WorkerController:
                 or event.type == EventType.DELETED
             ):
                 instance_names = [instance.name for instance in instances]
-                for instance in instances:
+                instance_ids = [event_model_id(instance) for instance in instances]
+                for instance_id in instance_ids:
+                    if instance_id is None:
+                        continue
+                    instance = await ModelInstance.one_by_id(session, instance_id)
+                    if not instance:
+                        continue
                     await ModelInstanceService(session).delete(instance)
 
                 if instance_names:
@@ -627,6 +657,8 @@ class WorkerController:
                         f"Delete instance {', '.join(instance_names)} "
                         f"since worker {worker_name} is {state}"
                     )
+                if event.type == EventType.DELETED:
+                    return
 
             if worker_state == WorkerStateEnum.READY:
                 await self.update_instance_states(
@@ -648,14 +680,22 @@ class WorkerController:
         new_state_message,
         log_update_reason,
     ):
+        targets = [
+            (event_model_id(instance), instance.name)
+            for instance in instances
+            if instance.state == old_state
+        ]
         instance_names = []
-        for instance in instances:
-            if instance.state == old_state:
-                instance_names.append(instance.name)
-
-                instance.state = new_state
-                instance.state_message = new_state_message
-                await ModelInstanceService(session).update(instance)
+        for instance_id, instance_name in targets:
+            if instance_id is None:
+                continue
+            instance = await ModelInstance.one_by_id(session, instance_id)
+            if not instance or instance.state != old_state:
+                continue
+            instance.state = new_state
+            instance.state_message = new_state_message
+            await ModelInstanceService(session).update(instance)
+            instance_names.append(instance_name)
         if instance_names:
             logger.debug(
                 f"Marked instance {', '.join(instance_names)} {new_state} "
@@ -687,7 +727,7 @@ class ModelFileController:
 
         file: ModelFile = event.data
         try:
-            async with AsyncSession(self._engine) as session:
+            async with AsyncSession(self._engine, expire_on_commit=False) as session:
                 file = await ModelFile.one_by_id(session, file.id)
                 if not file:
                     # In case the file is deleted
@@ -698,7 +738,9 @@ class ModelFileController:
                 )
 
             for instance_id in instance_ids:
-                async with AsyncSession(self._engine) as session:
+                async with AsyncSession(
+                    self._engine, expire_on_commit=False
+                ) as session:
                     current_file = await ModelFile.one_by_id(session, file.id)
                     instance = await ModelInstance.one_by_id(session, instance_id)
                     if not current_file or not instance:
@@ -754,7 +796,7 @@ async def sync_main_model_file_state(
     ):
         # Download started
         instance.state = ModelInstanceStateEnum.DOWNLOADING
-        instance.download_progress = 0
+        instance.download_progress = file.download_progress or 0
         instance.state_message = ""
         need_update = True
     elif (
@@ -782,6 +824,7 @@ async def sync_main_model_file_state(
         # Download failed
         instance.state = ModelInstanceStateEnum.ERROR
         instance.state_message = file.state_message
+        instance.download_progress = file.download_progress
         need_update = True
 
     if need_update:
@@ -829,6 +872,7 @@ async def sync_distributed_model_file_state(  # noqa: C901
                     instance.state_message = ""
                 need_update = True
             elif file.state == ModelFileStateEnum.ERROR:
+                item.download_progress = file.download_progress
                 instance.state = ModelInstanceStateEnum.ERROR
                 instance.state_message = file.state_message
                 need_update = True

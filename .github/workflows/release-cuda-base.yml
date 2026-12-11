@@ -5,12 +5,19 @@ on:
     branches:
       - release-cuda-base
   workflow_dispatch:
+    inputs:
+      rebuild_runtime:
+        description: "完整重建 CUDA/vLLM 运行时；默认只更新引擎"
+        required: false
+        type: boolean
+        default: false
 
 env:
   CUDA_VERSION: "13.0.3"
   CUDA_ARCHITECTURES: "75;80;86;89;90;100;120"
   RUNTIME_IMG: ghcr.io/${{ github.repository_owner }}/gpustack
-  RUNTIME_TAG: "cuda13.0.3-vllm0.26.0-omni0.26.0"
+  SOURCE_RUNTIME_TAG: "cuda13.0.3-vllm0.26.0-omni0.26.0"
+  RUNTIME_TAG: "cuda13.0.3-vllm0.26.0-omni0.26.0-llamacppb13146"
   BASE_IMG: nvidia/cuda:13.0.3-runtime-ubuntu24.04
   LLAMA_BUILD_IMG: nvidia/cuda:13.0.3-devel-ubuntu24.04
 
@@ -37,20 +44,17 @@ jobs:
           python-version: "3.10"
 
       - name: Build Python package
+        if: ${{ inputs.rebuild_runtime == true }}
         env:
-          VERSION: "v0.7.7"
-          UI_VERSION: "v0.7.7"
+          VERSION: "v0.7.18"
+          UI_VERSION: "v0.7.11"
         run: bash .beagle/build.sh
 
       - name: Download CUDA llama.cpp package
-        run: |
-          mkdir -p dist
-          . .beagle/llama.cpp.lock
-          echo "Downloading ${LLAMA_CPP_PACKAGE}.tar.gz..."
-          curl -fsSL "https://cache.ali.wodcloud.com/vscode/gpustack/llama.cpp/${LLAMA_CPP_PACKAGE}.tar.gz" -o dist/llama.cpp.tar.gz
-          ls -lh dist/llama.cpp.tar.gz
+        run: bash .beagle/download-cuda-llama-cpp.sh
 
       - name: Prepare CUDA llama-box package
+        if: ${{ inputs.rebuild_runtime == true }}
         run: |
           . .beagle/llama-box.lock
           cache_hit=false
@@ -101,7 +105,7 @@ jobs:
         uses: docker/build-push-action@v5
         with:
           context: .
-          file: ./.beagle/cuda-base.dockerfile
+          file: ${{ inputs.rebuild_runtime == true && '.beagle/cuda-base.dockerfile' || '.beagle/cuda-llama-base.dockerfile' }}
           platforms: linux/amd64
           push: true
           provenance: false
@@ -110,7 +114,7 @@ jobs:
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
           build-args: |
-            BASE=${{ env.BASE_IMG }}
+            BASE=${{ inputs.rebuild_runtime == true && env.BASE_IMG || format('{0}:{1}', env.RUNTIME_IMG, env.SOURCE_RUNTIME_TAG) }}
             VERSION=${{ env.RUNTIME_TAG }}
             CUDA_VERSION=${{ env.CUDA_VERSION }}
 

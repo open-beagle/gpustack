@@ -2,9 +2,12 @@ from tenacity import retry, stop_after_attempt, wait_fixed
 from unittest.mock import patch
 from gpustack.utils import hub
 from gpustack.utils.hub import (
+    FileEntry,
     get_hugging_face_model_min_gguf_path,
     get_model_scope_model_min_gguf_path,
     get_model_weight_size,
+    filter_filename,
+    match_file_and_calculate_size,
     match_model_scope_file_paths,
 )
 from gpustack.schemas.models import (
@@ -276,4 +279,76 @@ def test_match_model_scope_file_paths_filters_extra_file_to_same_root(monkeypatc
     assert got == [
         "Q4/model.gguf",
         "Q4/mmproj-f16.gguf",
+    ]
+
+
+def test_nested_modelscope_file_name_matches_and_keeps_mmproj_in_same_directory(
+    monkeypatch,
+):
+    class MockHubApi:
+        def get_model_files(self, model_id, **kwargs):
+            assert kwargs == {"recursive": True}
+            return [
+                {"Path": "UD-Q4_K_XL/DeepSeek-V4.1-Flash-1017.gguf"},
+                {"Path": "UD-Q4_K_XL/mmproj-model-f16.gguf"},
+                {"Path": "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1017.gguf"},
+                {"Path": "UD-Q8_K_XL/mmproj-model-f32.gguf"},
+            ]
+
+    monkeypatch.setattr(hub, "HubApi", MockHubApi)
+
+    got = match_model_scope_file_paths(
+        "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
+        "DeepSeek-V4.1-Flash-1017.gguf",
+        "*mmproj*.gguf",
+    )
+
+    assert got == [
+        "UD-Q4_K_XL/DeepSeek-V4.1-Flash-1017.gguf",
+        "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1017.gguf",
+        "UD-Q4_K_XL/mmproj-model-f16.gguf",
+    ]
+
+
+def test_filter_filename_matches_nested_file_by_name():
+    assert filter_filename(
+        "model.gguf",
+        [
+            "model.gguf",
+            "UD-Q8_K_XL/model.gguf",
+            "foo/bar/model.gguf",
+            "UD-Q8_K_XL/other.gguf",
+        ],
+    ) == ["UD-Q8_K_XL/model.gguf", "foo/bar/model.gguf", "model.gguf"]
+
+
+def test_prefer_same_parent_paths_does_not_cross_bind_extra_file():
+    assert hub.prefer_same_parent_paths(
+        ["UD-Q4_K_XL/model.gguf"],
+        ["UD-Q8_K_XL/mmproj-model-f32.gguf"],
+    ) == []
+
+
+def test_match_file_and_calculate_size_matches_nested_modelscope_files():
+    model = Model(
+        name="nested-gguf",
+        source=SourceEnum.MODEL_SCOPE,
+        model_scope_model_id="unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
+        model_scope_file_path="DeepSeek-V4.1-Flash-1017.gguf",
+        backend="llama-box",
+    )
+    size, paths = hub.match_file_and_calculate_size(
+        [
+            FileEntry("UD-Q8_K_XL/DeepSeek-V4.1-Flash-1017.gguf", 10),
+            FileEntry("UD-Q8_K_XL/mmproj-model-f32.gguf", 3),
+            FileEntry("UD-Q4_K_XL/mmproj-model-f16.gguf", 7),
+        ],
+        model,
+        "/cache",
+    )
+
+    assert size == 13
+    assert paths == [
+        "/cache/model_scope/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/UD-Q8_K_XL/DeepSeek-V4.1-Flash-1017.gguf",
+        "/cache/model_scope/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/UD-Q8_K_XL/mmproj-model-f32.gguf",
     ]

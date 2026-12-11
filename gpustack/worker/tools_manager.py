@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 import os
@@ -12,6 +13,7 @@ import time
 from typing import Optional, Dict, Union
 import zipfile
 import requests
+from packaging.version import Version
 
 from gpustack.schemas.models import BackendEnum
 from gpustack.utils.command import get_versioned_command
@@ -221,6 +223,20 @@ class ToolsManager:
         return target_file
 
     def _get_installed_llama_cpp_version(self) -> str:
+        lock_file = self.third_party_bin_path / "llama.cpp.lock"
+        if lock_file.is_file() and (self._os, self._arch, self._device) == (
+            "linux",
+            "amd64",
+            platform.DeviceTypeEnum.CUDA.value,
+        ):
+            content = lock_file.read_text(encoding="utf-8")
+            match = re.search(
+                r'''(?m)^\s*(?:export\s+)?LLAMA_CPP_VERSION\s*=\s*["']?([A-Za-z0-9][A-Za-z0-9._-]*)["']?\s*(?:#.*)?$''',
+                content,
+            )
+            if not match:
+                raise ValueError(f"llama.cpp 锁文件中的版本无效：{lock_file}")
+            return match.group(1)
         for version_key, version in self._current_tools_version.items():
             expected_key = get_llama_cpp_version_dir_name(
                 version,
@@ -228,7 +244,10 @@ class ToolsManager:
                 self._arch,
                 self._device,
             )
-            if version_key == expected_key:
+            command = get_llama_cpp_command(
+                self.third_party_bin_path / "llama.cpp" / expected_key
+            )
+            if version_key == expected_key and command.is_file():
                 return version
         raise RuntimeError(
             "No built-in llama.cpp version is installed. Specify a backend version "
@@ -338,6 +357,10 @@ class ToolsManager:
         self._download_llama_box(version, target_dir, file_name, disabled_dynamic_link)
 
     def install_versioned_vllm_with_deps(self, version: str):
+        if self._device == platform.DeviceTypeEnum.COREX.value:
+            self._link_corex_vendor_vllm(version)
+            return
+
         system = platform.system()
         arch = platform.arch()
         device = platform.device()
@@ -363,6 +386,11 @@ class ToolsManager:
         self.install_versioned_package_by_pipx("vllm", version, *install_args)
 
     def install_versioned_vllm_omni_with_deps(self, version: str):
+        if self._device == platform.DeviceTypeEnum.COREX.value:
+            raise RuntimeError(
+                "CoreX 尚无 vllm-omni 支持证据，禁止自动安装版本化 vllm-omni。"
+            )
+
         # Get custom dependencies from dependency manager
         install_args = (
             self._dependency_manager.get_pipx_install_args()
@@ -370,6 +398,77 @@ class ToolsManager:
             else []
         )
         self.install_versioned_package_by_pipx("vllm-omni", version, *install_args)
+
+    def _link_corex_vendor_vllm(self, version: str):
+        vendor_python = os.getenv(
+            "GPUSTACK_COREX_VENDOR_PYTHON", "/usr/local/bin/python3"
+        )
+        try:
+            result = subprocess.run(
+                [
+                    vendor_python,
+                    "-I",
+                    "-c",
+                    "import importlib.metadata, json, sysconfig; "
+                    "print(json.dumps({'version': importlib.metadata.version('vllm'), "
+                    "'cli': sysconfig.get_path('scripts') + '/vllm'}))",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=30,
+            )
+            metadata = json.loads(result.stdout)
+            vendor_version = metadata["version"]
+            vendor_cli = Path(metadata["cli"])
+            requested = Version(version)
+            installed = Version(vendor_version)
+            matches = requested == installed or (
+                not requested.is_prerelease
+                and not requested.is_postrelease
+                and requested.local is None
+                and requested == Version(installed.public)
+            )
+        except (
+            OSError,
+            subprocess.SubprocessError,
+            ValueError,
+            KeyError,
+            TypeError,
+        ) as exc:
+            raise RuntimeError(
+                f"无法通过厂商 Python {vendor_python} 读取 CoreX vLLM 元数据或解析版本；"
+                "禁止自动安装。请检查 GPUSTACK_COREX_VENDOR_PYTHON 和请求版本。"
+            ) from exc
+
+        if not matches:
+            raise RuntimeError(
+                f"CoreX 请求的 vLLM 版本 {version} 与厂商版本 {vendor_version} 不匹配，"
+                "禁止自动安装；请使用厂商基础版本。"
+            )
+        if (
+            not vendor_cli.is_absolute()
+            or not vendor_cli.is_file()
+            or not os.access(vendor_cli, os.X_OK)
+        ):
+            raise RuntimeError(
+                f"CoreX 厂商 vLLM CLI 不存在或不可执行：{vendor_cli}；禁止自动安装。"
+            )
+        if not self._bin_dir:
+            raise RuntimeError("CoreX 版本化 vLLM 需要设置 bin_dir。")
+
+        target = Path(self._bin_dir) / get_versioned_command("vllm", version)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.is_symlink():
+            if target.resolve() == vendor_cli.resolve():
+                return
+            target.unlink()
+        elif target.exists():
+            raise RuntimeError(
+                f"CoreX 版本化命令已存在且不是软链：{target}；请检查现有命令。"
+            )
+        # 直接链接厂商 CLI，保留其 shebang 和厂商 Python 运行环境。
+        target.symlink_to(vendor_cli)
 
     def install_versioned_vox_box_with_deps(self, version: str):
         # Get custom dependencies from dependency manager
@@ -625,10 +724,23 @@ class ToolsManager:
         logger.info(f"Downloading llama.cpp '{version}'")
         self._download_file(url_path, tmp_file)
 
+        expected_build = self._verify_llama_cpp_download(version, tmp_file)
         try:
             shutil.unpack_archive(str(tmp_file), str(llama_cpp_tmp_dir))
         except Exception as e:
             raise Exception(f"error extracting {tmp_file}: {e}") from e
+
+        if expected_build:
+            info_path = llama_cpp_tmp_dir / "build-info.json"
+            info = json.loads(info_path.read_text())
+            for key in (
+                "LLAMA_CPP_VERSION",
+                "LLAMA_CPP_COMMIT",
+                "CUDA_VERSION",
+                "CUDA_ARCHITECTURES",
+            ):
+                if info.get(key) != expected_build.get(key):
+                    raise ValueError(f"llama.cpp 缓存包构建信息不一致：{key}")
 
         def ignore_archives(_, names):
             return [
@@ -656,6 +768,31 @@ class ToolsManager:
                 os.chmod(file, st.st_mode | stat.S_IEXEC)
 
         shutil.rmtree(llama_cpp_tmp_dir)
+
+    def _verify_llama_cpp_download(self, version: str, archive: Path):
+        lock_path = self.third_party_bin_path / "llama.cpp.lock"
+        if not lock_path.is_file():
+            return None
+        values = {}
+        for line in lock_path.read_text(encoding="utf-8").splitlines():
+            key, separator, value = line.strip().partition("=")
+            if separator:
+                values[key.strip()] = value.strip().strip("\"'")
+        # 旧镜像及用户指定的其他版本没有本次构建锁，继续使用原有安装约定。
+        if values.get("LLAMA_CPP_VERSION") != version or not values.get(
+            "LLAMA_CPP_SHA256"
+        ):
+            return None
+        expected = values["LLAMA_CPP_SHA256"]
+        if not re.fullmatch(r"[0-9a-f]{64}", expected):
+            raise ValueError("llama.cpp 锁文件 SHA256 无效")
+        digest = hashlib.sha256()
+        with archive.open("rb") as source:
+            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(chunk)
+        if digest.hexdigest() != expected:
+            raise ValueError("llama.cpp 缓存包 SHA256 校验失败")
+        return values
 
     def _link_llama_box_rpc_server(self, target_dir: Path, src_file_name: str):
         """
@@ -1206,9 +1343,7 @@ def _has_bundled_cuda_llama_box(version: str) -> bool:
         return False
 
     version_dir = get_llama_box_version_dir_name(version)
-    command = get_llama_box_command(
-        third_party_bin_path("llama-box", version_dir)
-    )
+    command = get_llama_box_command(third_party_bin_path("llama-box", version_dir))
     if not command.is_file():
         return False
 

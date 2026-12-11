@@ -23,6 +23,11 @@ from gpustack.worker.collector import WorkerStatusCollector
 from gpustack.worker.rpc_server import RPCServer, RPCServerProcessInfo
 from gpustack.detectors.detector_factory import DetectorFactory
 from gpustack.utils.profiling import time_decorator
+from gpustack.worker.preheat_credential import (
+    clear_worker_upgrade_proof,
+    load_or_create_worker_upgrade_proof,
+    store_preheat_credential,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +56,11 @@ class WorkerManager:
         self._gpu_devices = cfg.get_gpu_devices()
         self._system_info = cfg.get_system_info()
         self._worker_uuid = worker_uuid
+        self._preheat_credential_path = os.path.join(
+            cfg.data_dir, "model_preheat_worker_credential"
+        )
+        self._preheat_upgrade_proof_data_dir = cfg.data_dir
+        self._load_preheat_credential()
 
         self._worker_name_from_config = cfg.worker_name is not None
 
@@ -109,6 +119,8 @@ class WorkerManager:
         self._registration_completed = True
 
     def _register_worker(self, worker: Worker):
+        has_credential = self._load_preheat_credential()
+        upgrade_proof = None
         logger.info(
             f"Registering worker: {worker.name}",
         )
@@ -123,18 +135,65 @@ class WorkerManager:
             if existing:
                 # keep labels from the existing worker
                 worker.labels = same_worker.labels
-                self._clientset.workers.update(id=same_worker.id, model_update=worker)
+                if has_credential:
+                    self._clientset.workers.update(
+                        id=same_worker.id,
+                        model_update=worker,
+                        registration=True,
+                    )
+                else:
+                    # 首次 POST 已提交但响应丢失时，持久 proof 是唯一恢复秘密。
+                    # legacy 身份没有这份秘密，服务端会拒绝并提示管理员 bootstrap。
+                    upgrade_proof = self._load_or_create_upgrade_proof()
+                    self._clientset.workers.create(worker, upgrade_proof=upgrade_proof)
             else:
-                self._clientset.workers.create(worker)
+                upgrade_proof = self._load_or_create_upgrade_proof()
+                self._clientset.workers.create(worker, upgrade_proof=upgrade_proof)
         except Exception as e:
             logger.error(f"Failed to register worker: {e}")
             raise
+
+        credential = self._clientset.workers.last_model_preheat_credential
+        if not credential:
+            raise RuntimeError("worker_preheat_credential_unavailable")
+        if self._store_preheat_credential(credential):
+            self._clientset.set_model_preheat_worker_credential(credential)
+        else:
+            # 另一个进程已落盘更高代次，绝不能用当前慢响应回退内存 header。
+            self._load_preheat_credential()
+        if upgrade_proof is not None:
+            self._clear_upgrade_proof()
 
         if update_name_file:
             # Modify files only after successful registration to avoid inconsistency problem
             asyncio.create_task(self._update_local_worker_name_file())
 
         logger.info(f"Worker {worker.name} registered.")
+
+    def _load_preheat_credential(self):
+        try:
+            with open(self._preheat_credential_path, "r", encoding="utf-8") as file:
+                credential = file.read().strip()
+            if credential:
+                self._clientset.set_model_preheat_worker_credential(credential)
+                return True
+        except FileNotFoundError:
+            pass
+        return False
+
+    def _store_preheat_credential(self, credential):
+        return store_preheat_credential(self._preheat_credential_path, credential)
+
+    def _load_or_create_upgrade_proof(self):
+        data_dir = getattr(self, "_preheat_upgrade_proof_data_dir", None)
+        if not data_dir:
+            return None
+        return load_or_create_worker_upgrade_proof(data_dir)
+
+    def _clear_upgrade_proof(self):
+        data_dir = getattr(self, "_preheat_upgrade_proof_data_dir", None)
+        if data_dir:
+            clear_worker_upgrade_proof(data_dir)
 
     def _check_same_worker(self) -> tuple[Worker | None, bool]:
         def _get_worker(params: dict) -> Worker | None:

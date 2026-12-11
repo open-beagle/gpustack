@@ -85,7 +85,137 @@ class {{ class_name }}Client:
         response = self._client.get_httpx_client().get(f"{self._url}/{id}")
         raise_if_response_error(response)
         return {{ class_name }}Public.model_validate(response.json())
+{% if class_name == "ModelPreheatWorkerTask" %}
+    def claim(self, id: int, claim: ModelPreheatWorkerTaskClaim):
+        response = self._client.get_httpx_client().post(
+            f"{self._url}/{id}/claim",
+            content=claim.model_dump_json(),
+            headers={"Content-Type": "application/json"},
+        )
+        raise_if_response_error(response)
+        return ModelPreheatWorkerTaskClaimed.model_validate(response.json())
 
+    async def aclaim(self, id: int, claim: ModelPreheatWorkerTaskClaim):
+        response = await self._client.get_async_httpx_client().post(
+            f"{self._url}/{id}/claim",
+            content=claim.model_dump_json(),
+            headers={"Content-Type": "application/json"},
+        )
+        raise_if_response_error(response)
+        return ModelPreheatWorkerTaskClaimed.model_validate(response.json())
+
+    def heartbeat(self, id: int, lease: ModelPreheatWorkerTaskLease):
+        response = self._client.get_httpx_client().post(
+            f"{self._url}/{id}/heartbeat",
+            content=lease.model_dump_json(),
+            headers={"Content-Type": "application/json"},
+        )
+        raise_if_response_error(response)
+        return ModelPreheatWorkerTaskClaimed.model_validate(response.json())
+
+    async def aheartbeat(self, id: int, lease: ModelPreheatWorkerTaskLease):
+        response = await self._client.get_async_httpx_client().post(
+            f"{self._url}/{id}/heartbeat",
+            content=lease.model_dump_json(),
+            headers={"Content-Type": "application/json"},
+        )
+        raise_if_response_error(response)
+        return ModelPreheatWorkerTaskClaimed.model_validate(response.json())
+
+    def progress(self, id: int, progress: ModelPreheatWorkerTaskProgress):
+        response = self._client.get_httpx_client().patch(
+            f"{self._url}/{id}/progress",
+            content=progress.model_dump_json(),
+            headers={"Content-Type": "application/json"},
+        )
+        raise_if_response_error(response)
+        return ModelPreheatWorkerTaskPublic.model_validate(response.json())
+
+    async def aprogress(self, id: int, progress: ModelPreheatWorkerTaskProgress):
+        response = await self._client.get_async_httpx_client().patch(
+            f"{self._url}/{id}/progress",
+            content=progress.model_dump_json(),
+            headers={"Content-Type": "application/json"},
+        )
+        raise_if_response_error(response)
+        return ModelPreheatWorkerTaskPublic.model_validate(response.json())
+
+    def complete(self, id: int, complete: ModelPreheatWorkerTaskComplete):
+        response = self._client.get_httpx_client().post(
+            f"{self._url}/{id}/complete",
+            content=complete.model_dump_json(),
+            headers={"Content-Type": "application/json"},
+        )
+        raise_if_response_error(response)
+        return ModelPreheatWorkerTaskPublic.model_validate(response.json())
+
+    async def acomplete(self, id: int, complete: ModelPreheatWorkerTaskComplete):
+        response = await self._client.get_async_httpx_client().post(
+            f"{self._url}/{id}/complete",
+            content=complete.model_dump_json(),
+            headers={"Content-Type": "application/json"},
+        )
+        raise_if_response_error(response)
+        return ModelPreheatWorkerTaskPublic.model_validate(response.json())
+
+    def fail(self, id: int, failure: ModelPreheatWorkerTaskFail):
+        response = self._client.get_httpx_client().post(
+            f"{self._url}/{id}/fail",
+            content=failure.model_dump_json(),
+            headers={"Content-Type": "application/json"},
+        )
+        raise_if_response_error(response)
+        return ModelPreheatWorkerTaskPublic.model_validate(response.json())
+
+    async def afail(self, id: int, failure: ModelPreheatWorkerTaskFail):
+        response = await self._client.get_async_httpx_client().post(
+            f"{self._url}/{id}/fail",
+            content=failure.model_dump_json(),
+            headers={"Content-Type": "application/json"},
+        )
+        raise_if_response_error(response)
+        return ModelPreheatWorkerTaskPublic.model_validate(response.json())
+
+    def get_execution_payload(
+        self,
+        id: int,
+        worker_uuid: str,
+        worker_id: int,
+        attempt: int,
+        token: str,
+    ):
+        response = self._client.get_httpx_client().get(
+            f"{self._url}/{id}/execution-payload",
+            headers={
+                "X-Worker-UUID": worker_uuid,
+                "X-Worker-ID": str(worker_id),
+                "X-Task-Attempt": str(attempt),
+                "X-Lease-Token": token,
+            },
+        )
+        raise_if_response_error(response)
+        return ModelPreheatWorkerTaskExecutionPayload.model_validate(response.json())
+
+    async def aget_execution_payload(
+        self,
+        id: int,
+        worker_uuid: str,
+        worker_id: int,
+        attempt: int,
+        token: str,
+    ):
+        response = await self._client.get_async_httpx_client().get(
+            f"{self._url}/{id}/execution-payload",
+            headers={
+                "X-Worker-UUID": worker_uuid,
+                "X-Worker-ID": str(worker_id),
+                "X-Task-Attempt": str(attempt),
+                "X-Lease-Token": token,
+            },
+        )
+        raise_if_response_error(response)
+        return ModelPreheatWorkerTaskExecutionPayload.model_validate(response.json())
+{% else %}
     def create(self, model_create: {{ class_name }}Create):
         response = self._client.get_httpx_client().post(
             self._url,
@@ -103,8 +233,18 @@ class {{ class_name }}Client:
         )
         raise_if_response_error(response)
         return {{ class_name }}Public.model_validate(response.json())
-
+{% if class_name == "ModelInstance" %}
+    def internal_update(self, id: int, model_update: ModelInstanceInternalUpdate):
+        response = self._client.get_httpx_client().put(
+            f"{self._url}/{id}/internal",
+            content=model_update.model_dump_json(),
+            headers={"Content-Type": "application/json"},
+        )
+        raise_if_response_error(response)
+        return ModelInstancePublic.model_validate(response.json())
+{% endif %}
     def delete(self, id: int):
         response = self._client.get_httpx_client().delete(f"{self._url}/{id}")
         raise_if_response_error(response)
+{% endif -%}
 {# A comment to ensure the last line has a newline character #}
