@@ -463,11 +463,54 @@ async def update_model_file(
     if not model_file:
         raise NotFoundException(message=f"Model file {id} not found")
 
+    # 下载进程可能拿着暂停前的整条更新请求迟到，不能用旧状态覆盖暂停。
+    if (
+        model_file.state == ModelFileStateEnum.PAUSED
+        and model_file_in.state != ModelFileStateEnum.PAUSED
+        and "download_progress" in model_file_in.model_fields_set
+    ):
+        return model_file
+
     try:
         await model_file.update(session, model_file_in)
     except Exception as e:
         raise InternalServerErrorException(message=f"Failed to update model file: {e}")
 
+    return model_file
+
+
+@router.post("/{id}/pause", response_model=ModelFilePublic)
+async def pause_model_file(session: SessionDep, id: int):
+    """原子暂停模型下载，保留本地临时文件供 reset 后续传。"""
+    model_file = await lock_model_file_for_sync_or_delete(session, id)
+    if not model_file:
+        raise NotFoundException(message=f"Model file {id} not found")
+    if model_file.state == ModelFileStateEnum.READY:
+        raise ConflictException(message="model_file_ready_cannot_pause")
+
+    execution = (
+        await session.exec(
+            select(ModelFileDownloadExecution).where(
+                ModelFileDownloadExecution.model_file_id == id
+            )
+        )
+    ).first()
+    if execution is not None:
+        if execution.state == ModelFileDownloadExecutionStateEnum.READY:
+            raise ConflictException(message="model_file_ready_cannot_pause")
+        if execution.state not in {
+            ModelFileDownloadExecutionStateEnum.PENDING,
+            ModelFileDownloadExecutionStateEnum.RUNNING,
+            ModelFileDownloadExecutionStateEnum.PAUSED,
+        }:
+            raise ConflictException(message="model_file_not_pauseable")
+        execution.state = ModelFileDownloadExecutionStateEnum.PAUSED
+        execution.state_message = "下载已暂停"
+        session.add(execution)
+
+    model_file.state = ModelFileStateEnum.PAUSED
+    model_file.state_message = "下载已暂停"
+    await model_file.update(session)
     return model_file
 
 
@@ -526,7 +569,7 @@ async def delete_model_file(
 
 @router.post("/{id}/reset", response_model=ModelFilePublic)
 async def reset_model_file(session: SessionDep, id: int):
-    model_file = await ModelFile.one_by_id(session, id)
+    model_file = await lock_model_file_for_sync_or_delete(session, id)
     if not model_file:
         raise NotFoundException(message=f"Model file {id} not found")
 

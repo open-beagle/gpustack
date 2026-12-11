@@ -1,10 +1,12 @@
 from types import SimpleNamespace
 import asyncio
+import threading
 from concurrent.futures import Future
 from unittest.mock import Mock
 
 from gpustack.api.exceptions import NotFoundException, HTTPException
 from gpustack.schemas.model_files import ModelFile, ModelFileStateEnum
+from gpustack.server.bus import EventType
 from gpustack.worker.model_file_manager import (
     ModelFileManager,
     ModelFileDownloadTask,
@@ -13,6 +15,38 @@ from gpustack.worker.model_file_manager import (
     _retry_download_completion_ack,
 )
 import pytest
+
+
+def test_cached_files_are_counted_once_with_resumed_progress(tmp_path):
+    task = ModelFileDownloadTask(
+        ModelFile(id=24, source="model_scope", worker_id=1), SimpleNamespace(), None
+    )
+    task._speed_lock = threading.Lock()
+    task._model_downloaded_size = 0
+    cached = tmp_path / "cached.bin"
+    cached.write_bytes(b"1234567890")
+    task._initialize_file_progress({str(cached): 10, str(tmp_path / "active.bin"): 20})
+    bar = SimpleNamespace(desc="active.bin", total=20, n=5, _gpustack_id=1)
+    assert task._record_byte_progress(bar) == 15
+    bar.n = 10
+    assert task._record_byte_progress(bar) == 20
+    assert task._record_byte_progress(bar) == 20
+
+
+def test_pause_event_cancels_only_its_download():
+    flag = Mock()
+    future = Mock()
+    manager = ModelFileManager.__new__(ModelFileManager)
+    manager._worker_id = 1
+    manager._active_downloads = {24: {"cancel_flag": flag, "future": future}}
+    manager._handle_model_file_event(
+        SimpleNamespace(type=EventType.UPDATED, data=ModelFile(
+            id=24, source="model_scope", model_scope_model_id="test/model",
+            worker_id=1, state="paused"
+        ))
+    )
+    flag.set.assert_called_once()
+    future.cancel.assert_called_once()
 
 
 def test_download_task_keeps_original_failure_detail():

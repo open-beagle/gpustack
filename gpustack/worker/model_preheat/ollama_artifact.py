@@ -4,7 +4,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from filelock import SoftFileLock
+from gpustack.worker.download_lock import download_file_lock
 
 from gpustack.worker.model_preheat.identity import ollama_model_filename
 from gpustack.worker.model_preheat.s3_client import (
@@ -35,7 +35,7 @@ def install_ollama_artifact(
     root.mkdir(parents=True, exist_ok=True)
     target = root / expected_filename
     lock_path = root / f"{expected_filename}.lock"
-    with SoftFileLock(str(lock_path)):
+    with download_file_lock(str(lock_path)):
         _raise_if_cancelled(cancel_check)
         manifest_file = manifest.files[0]
         if _matches_existing_file(target, manifest_file, cancel_check):

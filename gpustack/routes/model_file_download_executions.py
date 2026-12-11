@@ -30,7 +30,7 @@ from gpustack.schemas.model_file_download_executions import (
     ModelFileDownloadExecutionStateEnum,
     ModelFileTransferSourceEnum,
 )
-from gpustack.schemas.model_files import ModelFile, ModelFilePublic
+from gpustack.schemas.model_files import ModelFile, ModelFilePublic, ModelFileStateEnum
 from gpustack.schemas.model_preheat_s3_profiles import ModelPreheatS3Profile
 from gpustack.schemas.model_preheats import (
     ModelPreheatArtifact,
@@ -93,6 +93,11 @@ async def claim_model_file_download_execution(
     model_file = await session.get(ModelFile, model_file_id)
     if model_file is None:
         raise NotFoundException(message="model_file_not_found")
+    if (
+        model_file.state == ModelFileStateEnum.PAUSED
+        or execution.state == ModelFileDownloadExecutionStateEnum.PAUSED
+    ):
+        raise HTTPException(409, "execution_paused", "execution_paused")
     pinned_model_file_id = model_file.id
     await _authorize_execution(session, execution, model_file, identity)
 
@@ -517,6 +522,11 @@ async def complete_model_file_download_execution(
 ):
     execution, model_file = await _execution_and_model_file(session, model_file_id)
     await _authorize_execution(session, execution, model_file, identity)
+    if (
+        model_file.state == ModelFileStateEnum.PAUSED
+        or execution.state == ModelFileDownloadExecutionStateEnum.PAUSED
+    ):
+        raise HTTPException(409, "execution_paused", "execution_paused")
     if execution.state == ModelFileDownloadExecutionStateEnum.READY:
         s3_replay = (
             complete.transfer_source == ModelFileTransferSourceEnum.S3
@@ -598,6 +608,11 @@ async def fail_model_file_download_execution(
 ):
     execution, model_file = await _execution_and_model_file(session, model_file_id)
     await _authorize_execution(session, execution, model_file, identity)
+    if (
+        model_file.state == ModelFileStateEnum.PAUSED
+        or execution.state == ModelFileDownloadExecutionStateEnum.PAUSED
+    ):
+        raise HTTPException(409, "execution_paused", "execution_paused")
     if execution.state == ModelFileDownloadExecutionStateEnum.READY:
         raise HTTPException(
             409, "execution_already_completed", "execution_already_completed"
