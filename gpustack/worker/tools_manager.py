@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 import os
@@ -222,6 +223,20 @@ class ToolsManager:
         return target_file
 
     def _get_installed_llama_cpp_version(self) -> str:
+        lock_file = self.third_party_bin_path / "llama.cpp.lock"
+        if lock_file.is_file() and (self._os, self._arch, self._device) == (
+            "linux",
+            "amd64",
+            platform.DeviceTypeEnum.CUDA.value,
+        ):
+            content = lock_file.read_text(encoding="utf-8")
+            match = re.search(
+                r'''(?m)^\s*(?:export\s+)?LLAMA_CPP_VERSION\s*=\s*["']?([A-Za-z0-9][A-Za-z0-9._-]*)["']?\s*(?:#.*)?$''',
+                content,
+            )
+            if not match:
+                raise ValueError(f"llama.cpp 锁文件中的版本无效：{lock_file}")
+            return match.group(1)
         for version_key, version in self._current_tools_version.items():
             expected_key = get_llama_cpp_version_dir_name(
                 version,
@@ -229,7 +244,10 @@ class ToolsManager:
                 self._arch,
                 self._device,
             )
-            if version_key == expected_key:
+            command = get_llama_cpp_command(
+                self.third_party_bin_path / "llama.cpp" / expected_key
+            )
+            if version_key == expected_key and command.is_file():
                 return version
         raise RuntimeError(
             "No built-in llama.cpp version is installed. Specify a backend version "
@@ -706,10 +724,23 @@ class ToolsManager:
         logger.info(f"Downloading llama.cpp '{version}'")
         self._download_file(url_path, tmp_file)
 
+        expected_build = self._verify_llama_cpp_download(version, tmp_file)
         try:
             shutil.unpack_archive(str(tmp_file), str(llama_cpp_tmp_dir))
         except Exception as e:
             raise Exception(f"error extracting {tmp_file}: {e}") from e
+
+        if expected_build:
+            info_path = llama_cpp_tmp_dir / "build-info.json"
+            info = json.loads(info_path.read_text())
+            for key in (
+                "LLAMA_CPP_VERSION",
+                "LLAMA_CPP_COMMIT",
+                "CUDA_VERSION",
+                "CUDA_ARCHITECTURES",
+            ):
+                if info.get(key) != expected_build.get(key):
+                    raise ValueError(f"llama.cpp 缓存包构建信息不一致：{key}")
 
         def ignore_archives(_, names):
             return [
@@ -737,6 +768,31 @@ class ToolsManager:
                 os.chmod(file, st.st_mode | stat.S_IEXEC)
 
         shutil.rmtree(llama_cpp_tmp_dir)
+
+    def _verify_llama_cpp_download(self, version: str, archive: Path):
+        lock_path = self.third_party_bin_path / "llama.cpp.lock"
+        if not lock_path.is_file():
+            return None
+        values = {}
+        for line in lock_path.read_text(encoding="utf-8").splitlines():
+            key, separator, value = line.strip().partition("=")
+            if separator:
+                values[key.strip()] = value.strip().strip("\"'")
+        # 旧镜像及用户指定的其他版本没有本次构建锁，继续使用原有安装约定。
+        if values.get("LLAMA_CPP_VERSION") != version or not values.get(
+            "LLAMA_CPP_SHA256"
+        ):
+            return None
+        expected = values["LLAMA_CPP_SHA256"]
+        if not re.fullmatch(r"[0-9a-f]{64}", expected):
+            raise ValueError("llama.cpp 锁文件 SHA256 无效")
+        digest = hashlib.sha256()
+        with archive.open("rb") as source:
+            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(chunk)
+        if digest.hexdigest() != expected:
+            raise ValueError("llama.cpp 缓存包 SHA256 校验失败")
+        return values
 
     def _link_llama_box_rpc_server(self, target_dir: Path, src_file_name: str):
         """
@@ -1287,9 +1343,7 @@ def _has_bundled_cuda_llama_box(version: str) -> bool:
         return False
 
     version_dir = get_llama_box_version_dir_name(version)
-    command = get_llama_box_command(
-        third_party_bin_path("llama-box", version_dir)
-    )
+    command = get_llama_box_command(third_party_bin_path("llama-box", version_dir))
     if not command.is_file():
         return False
 

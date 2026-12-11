@@ -1,6 +1,7 @@
 import glob
 import logging
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -210,8 +211,18 @@ class LlamaBoxServer(InferenceServer):
     def _start_llama_cpp(self):
         try:
             self._ensure_llama_cpp_supported()
-            command_path = self._get_llama_cpp_command_path()
-            arguments = self._build_llama_cpp_arguments()
+            command_path = self._get_llama_cpp_command_path().resolve()
+            env = self.get_inference_running_env()
+            cwd = str(command_path.parent)
+            if platform.system() == "linux":
+                ld_library_path = env.get("LD_LIBRARY_PATH", "")
+                env["LD_LIBRARY_PATH"] = (
+                    ":".join([cwd, ld_library_path]) if ld_library_path else cwd
+                )
+            supports_load_mode = self._supports_llama_cpp_load_mode(
+                command_path, env, cwd
+            )
+            arguments = self._build_llama_cpp_arguments(supports_load_mode)
 
             logger.info("Starting llama.cpp server")
             logger.debug(
@@ -220,14 +231,6 @@ class LlamaBoxServer(InferenceServer):
             if self._model.env:
                 logger.debug(
                     f"Model environment variables: {', '.join(f'{key}={value}' for key, value in self._model.env.items())}"
-                )
-
-            env = self.get_inference_running_env()
-            cwd = str(command_path.parent)
-            if platform.system() == "linux":
-                ld_library_path = env.get("LD_LIBRARY_PATH", "")
-                env["LD_LIBRARY_PATH"] = (
-                    ":".join([cwd, ld_library_path]) if ld_library_path else cwd
                 )
 
             proc = subprocess.Popen(
@@ -254,6 +257,27 @@ class LlamaBoxServer(InferenceServer):
             except Exception as ue:
                 logger.error(f"Failed to update model instance: {ue}")
             sys.exit(1)
+
+    @staticmethod
+    def _supports_llama_cpp_load_mode(command_path: Path, env: dict, cwd: str) -> bool:
+        try:
+            result = subprocess.run(
+                [str(command_path.resolve()), "--help"],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=10,
+                env=env,
+                cwd=cwd,
+            )
+            return bool(
+                re.search(
+                    r"(?<![\w-])--load-mode(?![\w-])", result.stdout + result.stderr
+                )
+            )
+        except (OSError, subprocess.TimeoutExpired) as e:
+            logger.warning("无法探测 llama.cpp 加载模式，按旧版处理：%s", e)
+            return False
 
     def _ensure_llama_cpp_supported(self):
         if self._model.distributed_inference_across_workers:
@@ -308,10 +332,6 @@ class LlamaBoxServer(InferenceServer):
             if command_path.is_file():
                 return command_path
 
-        path_command = shutil.which("llama-server")
-        if path_command:
-            return Path(path_command)
-
         tools_manager = ToolsManager(
             tools_download_base_url=self._config.tools_download_base_url,
             data_dir=self._config.data_dir,
@@ -319,9 +339,18 @@ class LlamaBoxServer(InferenceServer):
             pipx_path=self._config.pipx_path,
             device=platform.device(),
         )
+        if version:
+            return tools_manager.install_llama_cpp(version)
+        try:
+            version = tools_manager._get_installed_llama_cpp_version()
+        except RuntimeError:
+            path_command = shutil.which("llama-server")
+            if path_command:
+                return Path(path_command)
+            raise
         return tools_manager.install_llama_cpp(version)
 
-    def _build_llama_cpp_arguments(self) -> List[str]:
+    def _build_llama_cpp_arguments(self, supports_load_mode: bool = False) -> List[str]:
         layers = -1
         claim = self._model_instance.computed_resource_claim
         if claim is not None and claim.offload_layers is not None:
@@ -346,7 +375,6 @@ class LlamaBoxServer(InferenceServer):
             self._model_path,
             "--alias",
             self._model.name,
-            "--no-mmap",
         ]
         arguments = ensure_metrics_enabled(arguments, self._model.backend_parameters)
 
@@ -378,6 +406,12 @@ class LlamaBoxServer(InferenceServer):
         self.normalize_mmproj_path()
         user_parameters = normalize_llama_cpp_parameters(
             self._model.backend_parameters or []
+        )
+        user_parameters = normalize_llama_cpp_load_mode(
+            user_parameters, supports_load_mode
+        )
+        user_parameters = normalize_chat_template_path(
+            user_parameters, self._model_path
         )
         if user_parameters:
             arguments.extend(user_parameters)
@@ -458,7 +492,79 @@ def normalize_llama_cpp_parameters(parameters: List[str]) -> List[str]:
         "max-projected-cache",
         "no-warmup",
     ]
-    return normalize_parameters(parameters, removes=removes)
+    # 通用归一化会拆分包含空格的独立值，先将模板选项与原始路径绑定。
+    preserved = []
+    i = 0
+    while i < len(parameters):
+        if parameters[i] == "--chat-template-file" and i + 1 < len(parameters):
+            preserved.append(f"--chat-template-file={parameters[i + 1]}")
+            i += 2
+        else:
+            preserved.append(parameters[i])
+            i += 1
+    return normalize_parameters(preserved, removes=removes)
+
+
+def normalize_llama_cpp_load_mode(
+    parameters: List[str], supports_load_mode: bool
+) -> List[str]:
+    result = []
+    explicit_mode = None
+    mmap = False
+    mlock = False
+    i = 0
+    while i < len(parameters):
+        parameter = parameters[i]
+        if parameter == "--load-mode":
+            if i + 1 >= len(parameters) or parameters[i + 1].startswith("--"):
+                raise ValueError("--load-mode 缺少加载模式")
+            explicit_mode = parameters[i + 1]
+            i += 2
+        elif parameter in ("--no-mmap", "--mmap", "--mlock"):
+            if parameter == "--mlock":
+                mlock = True
+            else:
+                mmap = parameter == "--mmap"
+            i += 1
+        else:
+            result.append(parameter)
+            i += 1
+    legacy_mode = (
+        "mmap+mlock"
+        if mmap and mlock
+        else ("mmap" if mmap else "mlock" if mlock else "none")
+    )
+    mode = explicit_mode if explicit_mode is not None else legacy_mode
+    if supports_load_mode:
+        return ["--load-mode", mode] + result
+    legacy_flags = {
+        "none": ["--no-mmap"],
+        "mmap": ["--mmap"],
+        "mlock": ["--no-mmap", "--mlock"],
+        "mmap+mlock": ["--mmap", "--mlock"],
+    }
+    if mode not in legacy_flags:
+        raise ValueError(f"当前 llama.cpp 不支持加载模式：{mode}")
+    return legacy_flags[mode] + result
+
+
+def normalize_chat_template_path(parameters: List[str], model_path: str) -> List[str]:
+    result = parameters.copy()
+    for i, parameter in enumerate(result):
+        if parameter != "--chat-template-file":
+            continue
+        if i + 1 >= len(result) or not result[i + 1] or result[i + 1].startswith("--"):
+            raise ValueError("--chat-template-file 缺少模板路径")
+        template = Path(result[i + 1])
+        if not template.is_absolute():
+            template = Path(model_path).parent.resolve() / template
+        try:
+            with template.open("rb"):
+                pass
+        except OSError as e:
+            raise ValueError(f"聊天模板文件无法读取：{template}：{e}") from e
+        result[i + 1] = str(template)
+    return result
 
 
 def get_rpc_servers(

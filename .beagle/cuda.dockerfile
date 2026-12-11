@@ -1,4 +1,4 @@
-ARG BASE=ghcr.io/open-beagle/gpustack:cuda13.0.3-vllm0.26.0-omni0.26.0
+ARG BASE=ghcr.io/open-beagle/gpustack:cuda13.0.3-vllm0.26.0-omni0.26.0-llamacppb13146
 
 FROM $BASE
 
@@ -7,6 +7,11 @@ RUN case ":${LD_LIBRARY_PATH}:" in \
       *:/usr/local/cuda/compat:*) echo "CUDA compat 不得进入运行时 LD_LIBRARY_PATH" >&2; exit 1 ;; \
       *) exit 0 ;; \
     esac
+
+# 确认基础镜像内的引擎与本次应用声明一致，避免误用旧基础镜像。
+COPY ./.beagle/llama.cpp.lock /tmp/expected-llama.cpp.lock
+RUN cmp /tmp/expected-llama.cpp.lock /opt/gpustack/third_party/bin/llama.cpp.lock && \
+    rm -f /tmp/expected-llama.cpp.lock
 
 # 安装 GPUStack 应用层。底层运行时依赖已内置在 CUDA runtime 镜像中。
 COPY ./dist/*.whl /tmp/

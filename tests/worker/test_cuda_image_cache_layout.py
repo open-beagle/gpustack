@@ -11,7 +11,7 @@ from gpustack.worker.tools_manager import (
 
 
 CUDA_VERSION = "13.0.3"
-GPUSTACK_VERSION = "0.7.17"
+GPUSTACK_VERSION = "0.7.18"
 UI_VERSION = "0.7.11"
 VLLM_VERSION = "0.26.0"
 
@@ -41,7 +41,7 @@ def test_cuda_release_versions_are_kept_in_sync():
     assert _toml_version(pyproject, "vllm-omni") == VLLM_VERSION
     assert 'transformers = ">=5.6.0"' in pyproject
 
-    runtime_tag = f"cuda{CUDA_VERSION}-vllm{VLLM_VERSION}-omni{VLLM_VERSION}"
+    runtime_tag = f"cuda{CUDA_VERSION}-vllm{VLLM_VERSION}-omni{VLLM_VERSION}-llamacppb13146"
     assert f'RUNTIME_TAG: "{runtime_tag}"' in base_workflow
     assert f'RUNTIME_TAG: "{runtime_tag}"' in release_workflow
     assert f"gpustack:{runtime_tag}" in app_dockerfile
@@ -269,12 +269,13 @@ def test_cuda_base_builds_and_installs_cuda_13_llama_cpp():
     assert build_script.index("mirrors.aliyun.com") < build_script.index(
         "apt-get update"
     )
-    assert "git ls-remote --tags --refs --sort=-version:refname" in build_script
+    assert 'git ls-remote' not in build_script
+    assert 'test "$(git -C' in build_script
     assert 'LLAMA_CPP_VERSION="${LLAMA_CPP_VERSION:-' not in build_script
     assert 'LOCK_FILE=/workspace/.beagle/llama.cpp.lock' in build_script
     assert 'mv -f "${LOCK_TMP}" "${LOCK_FILE}"' in build_script
     assert build_script.index("test -x") < build_script.index('mv -f "${LOCK_TMP}"')
-    assert "lib(cudart|cublas).*\\.so\\.12" in build_script
+    assert "cuda_llama_cpp.py validate" in build_script
     assert "60;61;70" not in build_script
 
 

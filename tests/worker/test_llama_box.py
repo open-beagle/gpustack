@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+import subprocess
 
 import pytest
 from pydantic import ValidationError
@@ -15,11 +16,139 @@ from gpustack.worker.backends.llama_box import (
     LlamaBoxServer,
     LlamaCppServer,
     normalize_llama_cpp_parameters,
+    normalize_llama_cpp_load_mode,
+    normalize_chat_template_path,
 )
 from gpustack.worker.tools_manager import (
     get_llama_cpp_package_name,
     get_llama_cpp_version_dir_name,
 )
+
+
+@pytest.mark.parametrize(
+    "parameters, mode",
+    [
+        ([], "none"),
+        (["--no-mmap"], "none"),
+        (["--mmap"], "mmap"),
+        (["--mlock"], "mlock"),
+        (["--mmap", "--mlock"], "mmap+mlock"),
+        (["--mlock", "--no-mmap"], "mlock"),
+        (["--load-mode", "mmap", "--no-mmap"], "mmap"),
+        (["--mmap", "--load-mode", "mlock"], "mlock"),
+    ],
+)
+@pytest.mark.parametrize("modern", [True, False])
+def test_llama_cpp_load_mode_conversion(parameters, mode, modern):
+    got = normalize_llama_cpp_load_mode(parameters + ["--ctx-size", "4096"], modern)
+    expected = (
+        ["--load-mode", mode]
+        if modern
+        else {
+            "none": ["--no-mmap"],
+            "mmap": ["--mmap"],
+            "mlock": ["--no-mmap", "--mlock"],
+            "mmap+mlock": ["--mmap", "--mlock"],
+        }[mode]
+    )
+    assert got == expected + ["--ctx-size", "4096"]
+
+
+def test_llama_cpp_load_mode_unknown_on_old_engine():
+    with pytest.raises(ValueError, match="不支持加载模式"):
+        normalize_llama_cpp_load_mode(["--load-mode", "other"], False)
+
+
+@pytest.mark.parametrize(
+    "param",
+    ["--chat-template-file=template.jinja", "--chat-template-file template.jinja"],
+)
+def test_chat_template_relative_to_model(tmp_path, param):
+    template = tmp_path / "template.jinja"
+    template.write_text("{{ messages }}", encoding="utf-8")
+    params = normalize_llama_cpp_parameters([param])
+    assert normalize_chat_template_path(params, str(tmp_path / "model.gguf")) == [
+        "--chat-template-file",
+        str(template),
+    ]
+    assert normalize_chat_template_path(
+        ["--chat-template-file", str(template)], "/other/model"
+    ) == ["--chat-template-file", str(template)]
+
+
+def test_chat_template_missing_reports_chinese_error(tmp_path):
+    with pytest.raises(ValueError, match="聊天模板文件无法读取"):
+        normalize_chat_template_path(
+            ["--chat-template-file", "missing"], str(tmp_path / "m.gguf")
+        )
+
+
+def test_help_probe_uses_runtime_environment(tmp_path):
+    binary = tmp_path / "llama-server"
+    binary.write_text(
+        '#!/bin/sh\n[ "$LD_LIBRARY_PATH" = "$PWD:libs" ] && echo "--load-mode MODE"\n',
+        encoding="utf-8",
+    )
+    binary.chmod(0o755)
+    assert LlamaCppServer._supports_llama_cpp_load_mode(
+        binary, {"LD_LIBRARY_PATH": f"{tmp_path}:libs"}, str(tmp_path)
+    )
+    assert not LlamaCppServer._supports_llama_cpp_load_mode(
+        binary, {"LD_LIBRARY_PATH": "other"}, str(tmp_path)
+    )
+
+
+def test_help_probe_timeout_falls_back(monkeypatch, tmp_path):
+    def timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired(args[0], kwargs["timeout"])
+
+    monkeypatch.setattr("gpustack.worker.backends.llama_box.subprocess.run", timeout)
+    assert not LlamaCppServer._supports_llama_cpp_load_mode(
+        tmp_path / "server", {}, str(tmp_path)
+    )
+
+
+def test_llama_cpp_command_selection(tmp_path, monkeypatch):
+    root = tmp_path / "tools"
+    root.mkdir()
+    monkeypatch.setenv("GPUSTACK_THIRD_PARTY_BIN", str(root))
+    monkeypatch.setattr(
+        "gpustack.worker.backends.llama_box.platform.system", lambda: "linux"
+    )
+    monkeypatch.setattr(
+        "gpustack.worker.backends.llama_box.platform.arch", lambda: "amd64"
+    )
+    monkeypatch.setattr(
+        "gpustack.worker.backends.llama_box.platform.device", lambda: "cuda"
+    )
+    path_binary = tmp_path / "path-server"
+    path_binary.touch()
+    monkeypatch.setattr(
+        "gpustack.worker.backends.llama_box.shutil.which", lambda _: str(path_binary)
+    )
+    server = object.__new__(LlamaCppServer)
+    server._model = SimpleNamespace(
+        env={}, backend=BackendEnum.LLAMA_CPP, backend_version=None
+    )
+    server._config = SimpleNamespace(
+        tools_download_base_url=None, data_dir=None, bin_dir=None, pipx_path=None
+    )
+    assert server._get_llama_cpp_command_path() == path_binary
+    builtin = root / "llama.cpp" / "llama.cpp-b13146-linux-amd64-cuda" / "llama-server"
+    builtin.parent.mkdir(parents=True)
+    builtin.touch()
+    (root / "llama.cpp.lock").write_text('LLAMA_CPP_VERSION="b13146"\n')
+    assert server._get_llama_cpp_command_path() == builtin
+    server._model.env = {"GPUSTACK_LLAMA_CPP_SERVER_PATH": str(path_binary)}
+    server._model.backend_version = "b9999"
+    assert server._get_llama_cpp_command_path() == path_binary
+    server._model.env = {}
+    monkeypatch.setattr(
+        "gpustack.worker.tools_manager.ToolsManager._download_llama_cpp",
+        lambda *args: (_ for _ in ()).throw(RuntimeError("下载指定版本")),
+    )
+    with pytest.raises(RuntimeError, match="下载指定版本"):
+        server._get_llama_cpp_command_path()
 
 
 def test_ensure_bool_parameter_adds_default_metrics_flag():
@@ -215,6 +344,31 @@ def test_llama_cpp_arguments_enable_metrics_by_default():
     assert got.count("--metrics") == 1
 
 
+def test_llama_cpp_arguments_apply_user_mode_and_template(tmp_path):
+    server = object.__new__(LlamaCppServer)
+    template = tmp_path / "chat.jinja"
+    template.write_text("template", encoding="utf-8")
+    server._model = SimpleNamespace(
+        name="model",
+        backend_parameters=[
+            "--load-mode=mmap+mlock",
+            "--no-mmap",
+            "--chat-template-file=chat.jinja",
+        ],
+    )
+    server._model_instance = SimpleNamespace(
+        port=1, computed_resource_claim=None, gpu_indexes=None
+    )
+    server._model_path = str(tmp_path / "model.gguf")
+    modern = server._build_llama_cpp_arguments(True)
+    legacy = server._build_llama_cpp_arguments()
+    assert modern[modern.index("--load-mode") + 1] == "mmap+mlock"
+    assert "--no-mmap" not in modern
+    assert "--load-mode" not in legacy
+    assert "--mmap" in legacy and "--mlock" in legacy
+    assert modern[modern.index("--chat-template-file") + 1] == str(template)
+
+
 def test_normalize_llama_cpp_parameters_preserves_regular_runtime_flag():
     got = normalize_llama_cpp_parameters(
         [
@@ -332,3 +486,34 @@ def test_llama_cpp_health_check_uses_gguf_fallback(monkeypatch):
         "http://127.0.0.1:18080/health",
         "http://127.0.0.1:18080/v1/models",
     ]
+
+
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        ["--chat-template-file", "chat templates/custom=template.jinja"],
+        ["--chat-template-file=chat templates/custom=template.jinja"],
+    ],
+)
+def test_template_path_survives_full_parameter_normalization(tmp_path, parameters):
+    template = tmp_path / "chat templates/custom=template.jinja"
+    template.parent.mkdir()
+    template.write_text("template")
+    normalized = normalize_llama_cpp_parameters(parameters)
+    got = normalize_chat_template_path(normalized, str(tmp_path / "model.gguf"))
+    assert got == ["--chat-template-file", str(template)]
+
+
+def test_template_relative_path_uses_model_snapshot_not_blob_directory(tmp_path):
+    snapshot = tmp_path / "snapshot"
+    blobs = tmp_path / "blobs"
+    snapshot.mkdir()
+    blobs.mkdir()
+    (blobs / "weights").touch()
+    (snapshot / "model.gguf").symlink_to(blobs / "weights")
+    template = snapshot / "chat.jinja"
+    template.write_text("template")
+    got = normalize_chat_template_path(
+        ["--chat-template-file", "chat.jinja"], str(snapshot / "model.gguf")
+    )
+    assert got == ["--chat-template-file", str(template)]
