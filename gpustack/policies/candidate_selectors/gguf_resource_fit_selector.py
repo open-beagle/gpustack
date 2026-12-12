@@ -914,6 +914,23 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
         if ram_claim > allocatable.ram:
             return None
 
+        if self._tensor_mode:
+            # llama.cpp tensor + auto 会根据实际设备显存决定卸载量，
+            # 不使用 parser 的分层显存峰值做硬拒绝。
+            gpu_indexes = [value[0] for value in gpu_combination]
+            vram_claim = {
+                gpu_index: allocatable.vram[gpu_index]
+                for gpu_index in gpu_indexes
+            }
+            return self._create_candidate(
+                worker,
+                self._total_layers,
+                ram_claim,
+                vram_claim,
+                gpu_indexes,
+                tensor_splitting,
+            )
+
         # vram
         vram_claim_matched = True
         vram_claim = {}
