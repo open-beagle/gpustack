@@ -17,7 +17,7 @@ env:
   CUDA_ARCHITECTURES: "75;80;86;89;90;100;120"
   RUNTIME_IMG: ghcr.io/${{ github.repository_owner }}/gpustack
   SOURCE_RUNTIME_TAG: "cuda13.0.3-vllm0.26.0-omni0.26.0"
-  RUNTIME_TAG: "cuda13.0.3-vllm0.26.0-omni0.26.0-llamacppb13146"
+  RUNTIME_TAG: "cuda13.0.3-vllm0.26.0-omni0.26.0-llamacppb13146mixb2e591c"
   BASE_IMG: nvidia/cuda:13.0.3-runtime-ubuntu24.04
   LLAMA_BUILD_IMG: nvidia/cuda:13.0.3-devel-ubuntu24.04
 
