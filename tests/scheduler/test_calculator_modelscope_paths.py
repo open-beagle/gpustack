@@ -2,6 +2,7 @@ import asyncio
 from types import SimpleNamespace
 
 from gpustack.scheduler import calculator
+from gpustack.scheduler.calculator import Estimate, LayerMemoryEstimate, MemoryEstimate
 from gpustack.schemas.models import Model, SourceEnum
 
 
@@ -75,3 +76,46 @@ def test_gguf_parser_full_offload_uses_parser_auto_value(monkeypatch):
     command = asyncio.run(calculator._gguf_parser_command(_model()))
 
     assert command[command.index("--gpu-layers") + 1] == "-2"
+
+
+def test_tensor_split_estimate_distributes_large_layer_across_devices():
+    estimate = Estimate(
+        items=[
+            MemoryEstimate(
+                fullOffloaded=True,
+                offloadLayers=41,
+                ram=LayerMemoryEstimate(0, 0),
+                vrams=[
+                    LayerMemoryEstimate(0, 40 * 1024**3),
+                    LayerMemoryEstimate(0, 220 * 1024**3),
+                ],
+            )
+        ],
+        architecture="deepseek41",
+    )
+
+    calculator._normalize_tensor_split_estimate(estimate, [1, 1, 1, 1, 1, 1])
+
+    claims = estimate.items[0].vrams
+    assert len(claims) == 6
+    assert max(claim.nonuma for claim in claims) < 60 * 1024**3
+
+
+def test_tensor_mode_parser_falls_back_to_layer_for_estimation(monkeypatch):
+    monkeypatch.setattr(calculator, "third_party_bin_path", lambda *args: "/gguf-parser")
+    monkeypatch.setattr(
+        calculator,
+        "_gguf_parser_command_args_from_source",
+        lambda *args, **kwargs: asyncio.sleep(0, result=["--path", "/model.gguf"]),
+    )
+    model = _model()
+    model.backend = "llama.cpp"
+    model.backend_parameters = [
+        "--split-mode=tensor",
+        "--tensor-split=1,1,1,1,1,1",
+    ]
+
+    command = asyncio.run(calculator._gguf_parser_command(model))
+
+    assert "--split-mode=layer" in command
+    assert "--split-mode=tensor" not in command

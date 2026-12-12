@@ -351,10 +351,19 @@ class LlamaBoxServer(InferenceServer):
         return tools_manager.install_llama_cpp(version)
 
     def _build_llama_cpp_arguments(self, supports_load_mode: bool = False) -> List[str]:
+        tensor_mode = (
+            find_parameter(self._model.backend_parameters, ["split-mode", "sm"])
+            == "tensor"
+        )
         layers = -1
         claim = self._model_instance.computed_resource_claim
         if claim is not None and claim.offload_layers is not None:
             layers = claim.offload_layers
+
+        if tensor_mode:
+            if not self._model_instance.gpu_indexes:
+                raise ValueError("tensor 切分需要调度到 GPU，不能启动 CPU 实例")
+            layers = "auto"
 
         default_parallel = "4"
         if is_renaker_model(self._model) or is_embedding_model(self._model):
@@ -413,6 +422,10 @@ class LlamaBoxServer(InferenceServer):
         user_parameters = normalize_chat_template_path(
             user_parameters, self._model_path
         )
+        if tensor_mode:
+            # 当前引擎的 tensor 模式不支持 fit，显式关闭以消除默认开启。
+            user_parameters = normalize_parameters(user_parameters, removes=["fit"])
+            user_parameters.extend(["--fit", "off"])
         if user_parameters:
             arguments.extend(user_parameters)
 
