@@ -1,4 +1,4 @@
-ARG BASE=ghcr.io/open-beagle/gpustack:cuda13.0.3-vllm0.26.0-omni0.26.0-llamacppb13146
+ARG BASE=ghcr.io/open-beagle/gpustack:cuda13.0.3-vllm0.26.0-omni0.26.0-llamacppb13146mixb2e591c
 
 FROM $BASE
 

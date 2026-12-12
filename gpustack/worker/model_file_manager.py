@@ -11,6 +11,7 @@ import platform
 import socket
 import time
 import threading
+from contextlib import nullcontext
 from typing import Dict
 from modelscope.hub.constants import TEMPORARY_FOLDER_NAME
 from multiprocessing import Manager, cpu_count
@@ -40,6 +41,7 @@ from gpustack.server.bus import Event, EventType
 from gpustack.utils import hub
 from gpustack.utils.file import delete_path
 from gpustack.worker import downloaders
+from gpustack.worker.download_lock import download_cancellation
 from gpustack.server.model_preheat_revision import modelscope_upstream_revision
 
 
@@ -281,11 +283,17 @@ class ModelFileManager:
             # Ignore model files that are not assigned to this worker.
             return
 
-        logger.trace(f"Received model file event: {event.type} {mf.id} {mf.state}")
+        logger.debug(f"Received model file event: {event.type} {mf.id} {mf.state}")
 
         if event.type == EventType.DELETED:
             asyncio.create_task(self._handle_deletion(mf))
         elif event.type in {EventType.CREATED, EventType.UPDATED}:
+            if mf.state == ModelFileStateEnum.PAUSED:
+                entry = self._active_downloads.pop(mf.id, None)
+                if entry is not None:
+                    entry["cancel_flag"].set()
+                    entry["future"].cancel()
+                return
             if mf.state != ModelFileStateEnum.DOWNLOADING:
                 return
             self._create_download_task(mf)
@@ -516,6 +524,8 @@ class ModelFileManager:
                     or cancel_flag.is_set()
                 ):
                     return
+                if result.get("paused"):
+                    return
                 if result.get("error_code"):
                     try:
                         self._clientset.model_files.fail_download_execution(
@@ -670,27 +680,21 @@ class ModelFileDownloadTask:
             password=self._config.token,
         )
         self._download_start_time = time.time()
-        self._ensure_model_file_size_and_paths()
-
         self._speed_lock = threading.Lock()
-        # Lock for _model_downloaded_size/_last_download_update_time/_last_downloaded_size to avoid race condition
         self._model_downloaded_size = 0
         self._last_download_update_time = 0
         self._last_downloaded_size = 0
         self._byte_progress_by_file = {}
+        self._expected_file_sizes = {}
 
         self._setup_instance_log_files()
-
-        self._model_downloaded_size = 0
-        self._last_download_update_time = 0
-        self._last_downloaded_size = 0
+        self._ensure_model_file_size_and_paths()
 
         logger.debug(f"Initializing task for {self._model_file.readable_source}")
         self._update_progress_func = partial(
             self._update_model_file_progress, self._model_file.id
         )
         self._model_file_size = self._model_file.size
-        self._model_downloaded_size = 0
         self.hijack_tqdm_progress()
 
     def _setup_instance_log_files(self):
@@ -830,28 +834,31 @@ class ModelFileDownloadTask:
     def run(self):
         try:
             self.prerun()
-            self._write_to_instance_download_logs(
-                f"Model file download task started: {self._model_file.readable_source}"
-            )
-            if self._reconcile_completed_model_file():
+            with download_cancellation(self._check_download_cancelled):
                 self._write_to_instance_download_logs(
-                    f"Model file already exists locally: {self._model_file.readable_source}"
+                    f"Model file download task started: {self._model_file.readable_source}"
                 )
-                return {
-                    "transfer_source": ModelFileTransferSourceEnum.CURRENT_NODE,
-                    "source_worker_id": self._model_file.worker_id,
-                }
+                if self._reconcile_completed_model_file():
+                    self._write_to_instance_download_logs(
+                        f"Model file already exists locally: {self._model_file.readable_source}"
+                    )
+                    return {
+                        "transfer_source": ModelFileTransferSourceEnum.CURRENT_NODE,
+                        "source_worker_id": self._model_file.worker_id,
+                    }
 
-            self._download_model_file()
-            self._write_to_instance_download_logs(
-                f"Model file download task completed successfully: {self._model_file.readable_source}"
-            )
-            return self._transfer_result()
+                self._download_model_file()
+                self._write_to_instance_download_logs(
+                    f"Model file download task completed successfully: {self._model_file.readable_source}"
+                )
+                return self._transfer_result()
         except asyncio.CancelledError:
             self._write_to_instance_download_logs(
                 f"Download task cancelled: {self._model_file.readable_source}"
             )
-            return {"error_code": "worker_execution_failed"}
+            return {"paused": True} if self._cancel_flag.is_set() else {
+                "error_code": "worker_execution_failed"
+            }
         except Exception as e:
             error_code = _download_error_code(e)
             error_message = getattr(e, "message", None) or str(e) or error_code
@@ -867,6 +874,7 @@ class ModelFileDownloadTask:
             return {"error_code": error_code, "error_message": error_message}
 
     def _download_model_file(self):
+        self._check_download_cancelled()
         self._write_to_instance_download_logs(
             f"Downloading model file: {self._model_file.readable_source}"
         )
@@ -881,6 +889,7 @@ class ModelFileDownloadTask:
             execution=self._execution,
         )
         self._download_completed = True
+        self._check_download_cancelled()
         self._update_model_file(
             self._model_file.id,
             state=ModelFileStateEnum.READY,
@@ -923,6 +932,7 @@ class ModelFileDownloadTask:
         }
 
     def _reconcile_completed_model_file(self) -> bool:
+        self._check_download_cancelled()
         if not self._local_model_file_complete():
             return False
 
@@ -937,25 +947,13 @@ class ModelFileDownloadTask:
         return True
 
     def _local_model_file_complete(self) -> bool:
-        if not self._model_file.size or not self._model_file.resolved_paths:
+        if not self._expected_file_sizes:
             return False
 
-        total_size = 0
-        for path in self._model_file.resolved_paths:
-            matched_paths = glob.glob(path) if '*' in path else [path]
-            if not matched_paths:
-                return False
-
-            for matched_path in matched_paths:
-                path_obj = Path(matched_path)
-                if path_obj.is_file():
-                    total_size += path_obj.stat().st_size
-                elif path_obj.is_dir():
-                    total_size += self._directory_size(path_obj)
-                else:
-                    return False
-
-        return total_size >= self._model_file.size
+        return all(
+            Path(path).is_file() and Path(path).stat().st_size == expected_size
+            for path, expected_size in self._expected_file_sizes.items()
+        )
 
     @staticmethod
     def _directory_size(path: Path) -> int:
@@ -1164,8 +1162,6 @@ class ModelFileDownloadTask:
         )
 
     def _ensure_model_file_size_and_paths(self):
-        if self._model_file.size is not None and self._model_file.resolved_paths:
-            return
         if self._execution and (
             self._execution.artifact_id or not self._execution.source_fallback_enabled
         ):
@@ -1194,11 +1190,58 @@ class ModelFileDownloadTask:
         )
 
         self._model_file.size = size
+        self._initialize_file_progress(
+            self._map_expected_file_sizes(repo_file_list, file_paths)
+        )
         self._update_model_file(
             self._model_file.id, size=size, resolved_paths=file_paths
         )
 
+    @staticmethod
+    def _map_expected_file_sizes(files, paths):
+        """按远端清单把每个本地目标映射到唯一的期望字节数。"""
+        result = {}
+        for path in paths:
+            normalized_path = str(path).replace(os.sep, "/")
+            matched = False
+            for entry in files:
+                name = str(getattr(entry, "rfilename", "")).replace(os.sep, "/")
+                size = getattr(entry, "size", None)
+                if name and size is not None and normalized_path.endswith("/" + name):
+                    result[str(path)] = int(size)
+                    matched = True
+                    break
+            if matched:
+                continue
+            for entry in files:
+                name = str(getattr(entry, "rfilename", "")).replace(os.sep, "/")
+                size = getattr(entry, "size", None)
+                if name and size is not None:
+                    result[str(Path(path) / name)] = int(size)
+        return result
+
+    def _initialize_file_progress(self, expected_file_sizes):
+        """把已完整落盘的远端文件一次性计入总进度。"""
+        self._expected_file_sizes = {
+            str(path): int(size) for path, size in expected_file_sizes.items()
+        }
+        self._byte_progress_by_file = {}
+        self._model_downloaded_size = 0
+        for path, expected_size in self._expected_file_sizes.items():
+            file_path = Path(path)
+            if file_path.is_file() and file_path.stat().st_size == expected_size:
+                self._byte_progress_by_file[(path, expected_size)] = expected_size
+                self._model_downloaded_size += expected_size
+
+    def _check_download_cancelled(self):
+        """在下载器、校验和锁等待边界检查暂停或删除信号。"""
+        if self._cancel_flag is not None and self._cancel_flag.is_set():
+            raise asyncio.CancelledError("下载已暂停或取消")
+
     def _update_model_file_progress(self, model_file_id: int, progress: float):
+        current = self._clientset.model_files.get(id=model_file_id)
+        if current.state != ModelFileStateEnum.DOWNLOADING:
+            return
         self._update_model_file(model_file_id, download_progress=progress)
 
     def _update_model_file(self, id: int, **kwargs):

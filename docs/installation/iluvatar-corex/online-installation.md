@@ -68,7 +68,7 @@ docker run -d --name windstack-corex-test \
 
 基础镜像会清空厂商继承的 `PYTHONPATH` 和 `PIP_CONSTRAINT`，防止其将全局包和厂商约束注入应用 venv；厂商 Python 仍通过默认 site-packages 加载自身运行时。
 
-显式指定 vLLM 后端版本时必须匹配厂商基础版本 `0.27.1`，不会从 PyPI 安装其他版本。当前不启用 vLLM-Omni。llama-box 预装 `v0.0.171` CPU 包，gguf-parser 为 `v0.22.1`；不能据此宣称 llama-box 支持天数 GPU。
+显式指定 vLLM 后端版本时必须匹配厂商基础版本 `0.27.1`，不会从 PyPI 安装其他版本。当前不启用 vLLM-Omni。llama-box 预装 `v0.0.171` CPU 包，gguf-parser 为 `v0.31.0`；不能据此宣称 llama-box 支持天数 GPU。
 
 厂商原镜像的 `pip check` 已有 18 项 CUDA 上游元数据差异。校验脚本限定并记录这些差异，拒绝其他依赖错误；应用隔离环境的 `pip check` 必须通过，完整版本记录保存在 `/opt/gpustack/corex-runtime.json`。禁止通过全局升级包或补装 NVIDIA 依赖消除厂商差异。
 

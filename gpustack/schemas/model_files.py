@@ -16,6 +16,7 @@ from gpustack.schemas.models import ModelSource, ModelInstance
 class ModelFileStateEnum(str, Enum):
     ERROR = "error"
     DOWNLOADING = "downloading"
+    PAUSED = "paused"
     READY = "ready"
 
 
