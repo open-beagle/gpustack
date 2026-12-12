@@ -20,6 +20,8 @@ from gpustack.policies.base import (
     ScheduleCandidatesSelector,
 )
 from gpustack.schemas.models import (
+    BackendEnum,
+    get_gguf_runtime,
     ComputedResourceClaim,
     Model,
     ModelInstanceSubordinateWorker,
@@ -124,6 +126,10 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
 
     def _initialize_model_parameters(self, model: Model):
         """Initialize model parameters."""
+        self._tensor_mode = (
+            get_gguf_runtime(model) == BackendEnum.LLAMA_CPP
+            and find_parameter(model.backend_parameters, ["split-mode", "sm"]) == "tensor"
+        )
         self._param_tensor_split = None
         self._param_gpu_layers = None
         self._param_ctx_size_in_kib = 8192
@@ -278,7 +284,18 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
                 break
 
     async def _set_offload_resource_claim(self):
-        result = await self._calculate_model_resource_claim()
+        tensor_split = None
+        if self._tensor_mode and self._param_tensor_split:
+            try:
+                tensor_split = [
+                    int(value) for value in self._param_tensor_split.split(",")
+                ]
+            except ValueError:
+                tensor_split = None
+
+        result = await self._calculate_model_resource_claim(
+            tensor_split=tensor_split
+        )
 
         rpc_result = await self._calculate_model_resource_claim(
             tensor_split=[1, 1],
@@ -442,6 +459,10 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
         return candidates
 
     async def _should_skip_candidate_func(self, candidate_func) -> bool:
+        # tensor 模式只走单机多卡完整卸载，禁止回退纯 CPU 或 RPC。
+        if self._tensor_mode and candidate_func != self.find_single_worker_multi_gpu_full_offloading_candidates:
+            return True
+
 
         # Skip conditions for CPU offloading.
         if not self._model.cpu_offloading and candidate_func in [
@@ -791,6 +812,10 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
         """
 
         is_unified_memory = worker.status.memory.is_unified_memory
+        if self._tensor_mode and (
+            is_unified_memory or any(gpu.type != "cuda" for gpu in worker.status.gpu_devices)
+        ):
+            return None
         allocatable = await self._get_worker_allocatable_resource(worker)
 
         # Pre filter
@@ -857,7 +882,10 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
     ) -> ModelInstanceScheduleCandidate:
 
         # Check the resource claim should at least satisfy the minium resource claim(single gpu full offload).
-        vram_sum = sum([value[-1] for value in gpu_combination])
+        vram_sum = sum(
+            allocatable.vram[value[0]] if self._tensor_mode else value[-1]
+            for value in gpu_combination
+        )
         if (
             is_unified_memory and vram_sum < self._uma_single_gpu_full_offload_vram
         ) or (
@@ -902,7 +930,9 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
                 vram_claim_matched = False
                 break
 
-            vram_claim[real_gpu_index] = single_gpu_vram_claim
+            vram_claim[real_gpu_index] = (
+                gpu_allocatable if self._tensor_mode else single_gpu_vram_claim
+            )
 
         if not vram_claim_matched:
             # stop to check other combinations have the same gpu count.

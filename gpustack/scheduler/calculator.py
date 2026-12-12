@@ -15,6 +15,8 @@ from gpustack.schemas.models import (
     Model,
     SourceEnum,
     get_mmproj_filename,
+    BackendEnum,
+    get_gguf_runtime,
 )
 from gpustack.utils.convert import parse_duration, safe_int
 from gpustack.utils.hub import (
@@ -564,6 +566,40 @@ def add_parameter_with_value(
             command_list.extend([flag_name, value])
 
 
+def _normalize_tensor_split_estimate(
+    estimate: Estimate, split_values: List[int]
+) -> Estimate:
+    """按 tensor 比例保守分摊总显存，额外保留 10% 和每卡 2 GiB 余量。"""
+    total_split = sum(split_values)
+    if total_split <= 0:
+        return estimate
+
+    for item in estimate.items:
+        if not item.vrams:
+            continue
+        total_nonuma = sum(vram.nonuma for vram in item.vrams)
+        total_uma = sum(vram.uma for vram in item.vrams)
+        if not total_nonuma and not total_uma:
+            continue
+        item.vrams = [
+            LayerMemoryEstimate(
+                uma=(
+                    (total_uma * value * 11 + total_split * 10 - 1)
+                    // (total_split * 10)
+                    + 2 * 1024**3
+                ),
+                nonuma=(
+                    (total_nonuma * value * 11 + total_split * 10 - 1)
+                    // (total_split * 10)
+                    + 2 * 1024**3
+                ),
+                handleLayers=item.offloadLayers,
+            )
+            for value in split_values
+        ]
+    return estimate
+
+
 async def _gguf_parser_command(  # noqa: C901
     model: Model, offload: GPUOffloadEnum = GPUOffloadEnum.Full, **kwargs
 ):
@@ -583,6 +619,9 @@ async def _gguf_parser_command(  # noqa: C901
     # Extend the command with mutable arguments.
     params = GGUFParserCommandMutableParameters(backend_version=model.backend_version)
     params.from_args(model.backend_parameters)
+    if params.split_mode == "tensor":
+        # parser 尚未支持 tensor，先计算分层总量，再进行保守分摊。
+        params.split_mode = "layer"
     params.extend_command(command)
     # Extend the command with controlled arguments.
     cache_dir = kwargs.get("cache_dir")
@@ -693,6 +732,14 @@ async def calculate_model_resource_claim(
 
         cmd_output = stdout.decode()
         claim: GGUFParserOutput = GGUFParserOutput.from_json(cmd_output)
+        if (
+            get_gguf_runtime(model) == BackendEnum.LLAMA_CPP
+            and find_parameter(model.backend_parameters, ["split-mode", "sm"]) == "tensor"
+            and offload != GPUOffloadEnum.Disable
+            and kwargs.get("tensor_split")
+            and not kwargs.get("rpc")
+        ):
+            _normalize_tensor_split_estimate(claim.estimate, kwargs["tensor_split"])
         latency = time.time() - start_time
 
         if offload == GPUOffloadEnum.Full:

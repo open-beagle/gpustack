@@ -21,6 +21,7 @@ from gpustack.schemas.models import (
     ModelInstancesPublic,
     GPUSelector,
     get_backend,
+    get_gguf_runtime,
     is_gguf_backend,
     is_audio_model,
     BackendEnum,
@@ -177,14 +178,31 @@ async def validate_model_in(
     if isinstance(model_in, ModelUpdate) and model_in.placement_override:
         await validate_placement_override(session, model_in)
 
+    tensor_mode = (
+        get_gguf_runtime(model_in) == BackendEnum.LLAMA_CPP
+        and find_parameter(model_in.backend_parameters, ["split-mode", "sm"]) == "tensor"
+    )
+    if tensor_mode:
+        if model_in.distributed_inference_across_workers:
+            raise BadRequestException(message="tensor 切分仅支持单 Worker 的 CUDA GPU")
+        split = find_parameter(model_in.backend_parameters, ["ts", "tensor-split"])
+        if split:
+            try:
+                values = [int(value) for value in split.split(",")]
+                if len(values) < 2 or any(value <= 0 for value in values):
+                    raise ValueError()
+            except ValueError:
+                raise BadRequestException(message="tensor-split 需要至少两个正整数比例，例如 1,1")
+
     if model_in.backend_parameters:
         param_gpu_layers = find_parameter(
             model_in.backend_parameters, ["ngl", "gpu-layers", "n-gpu-layers"]
         )
 
         if param_gpu_layers:
+            runtime_auto = tensor_mode and param_gpu_layers in ("auto", "all")
             int_param_gpu_layers = safe_int(param_gpu_layers, None)
-            if (
+            if not runtime_auto and (
                 not param_gpu_layers.isdigit()
                 or int_param_gpu_layers < 0
                 or int_param_gpu_layers > 999
@@ -201,6 +219,9 @@ async def validate_model_in(
                 raise BadRequestException(
                     message="Cannot set --gpu-layers to 0 and manually select GPUs at the same time. Setting --gpu-layers to 0 means running on CPU only."
                 )
+
+        if tensor_mode and param_gpu_layers and param_gpu_layers not in ("auto", "all", "999"):
+            raise BadRequestException(message="tensor 切分需要完整 GPU 卸载，请使用 --gpu-layers=auto 或省略此参数")
 
         param_port = find_parameter(model_in.backend_parameters, ["port"])
 
