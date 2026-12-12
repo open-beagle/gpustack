@@ -62,3 +62,16 @@ def test_gguf_parser_modelscope_args_keep_model_and_mmproj_directory(monkeypatch
         "--ms-mmproj-file",
         "UD-Q8_K_XL/mmproj-model-f32.gguf",
     ]
+
+
+def test_gguf_parser_full_offload_uses_parser_auto_value(monkeypatch):
+    monkeypatch.setattr(calculator, "third_party_bin_path", lambda *args: "/gguf-parser")
+    monkeypatch.setattr(
+        calculator,
+        "_gguf_parser_command_args_from_source",
+        lambda *args, **kwargs: asyncio.sleep(0, result=["--path", "/model.gguf"]),
+    )
+
+    command = asyncio.run(calculator._gguf_parser_command(_model()))
+
+    assert command[command.index("--gpu-layers") + 1] == "-2"
