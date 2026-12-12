@@ -590,7 +590,9 @@ async def _gguf_parser_command(  # noqa: C901
         command.extend(["--cache-path", cache_dir])
 
     if offload == GPUOffloadEnum.Full:
-        command.extend(["--gpu-layers", "-1"])
+        # gguf-parser uses -2 for automatic full-offload estimation.  -1 is
+        # llama.cpp's runtime auto value and is rejected by newer parsers.
+        command.extend(["--gpu-layers", "-2"])
     elif offload == GPUOffloadEnum.Partial:
         command.extend(["--gpu-layers-step", "1"])
     elif offload == GPUOffloadEnum.Disable:
