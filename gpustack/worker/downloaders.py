@@ -6,7 +6,7 @@ import re
 import fnmatch
 import shutil
 from concurrent.futures import ThreadPoolExecutor
-from filelock import SoftFileLock
+from gpustack.worker.download_lock import download_file_lock
 from minio.error import S3Error
 import requests
 from urllib3.exceptions import HTTPError as Urllib3HTTPError
@@ -331,7 +331,7 @@ def _download_execution_artifact(execution, local_dir, cache_dir) -> List[str]:
     target_root = Path(local_dir or Path(cache_dir) / source_cache / group / name)
     lock_path = Path(cache_dir) / source_cache / group / f"{name}.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with SoftFileLock(str(lock_path)):
+    with download_file_lock(str(lock_path)):
         downloaded_paths = []
         for manifest_file in manifest.files:
             target = target_root / decode_path(manifest_file.path)
@@ -853,7 +853,7 @@ class HfDownloader:
             local_dir = os.path.join(cache_dir, group_or_owner, name)
 
         logger.info(f"Retrieving file lock: {lock_filename}")
-        with SoftFileLock(lock_filename):
+        with download_file_lock(lock_filename):
             if filename:
                 return cls.download_file(
                     repo_id=repo_id,
@@ -1045,7 +1045,7 @@ class OllamaLibraryDownloader:
         lock_filename = model_path + ".lock"
 
         logger.info(f"Retrieving file lock: {lock_filename}")
-        with SoftFileLock(lock_filename):
+        with download_file_lock(lock_filename):
             if os.path.exists(model_path):
                 return [model_path]
 
@@ -1449,7 +1449,7 @@ class ModelScopeDownloader:
             local_dir = os.path.join(cache_dir, group_or_owner, name)
 
         logger.info(f"Retrieving file lock: {lock_filename}")
-        with SoftFileLock(lock_filename):
+        with download_file_lock(lock_filename):
             if file_path:
                 if revision:
                     remote_files = ModelScopeHubApi().list_repo_files(

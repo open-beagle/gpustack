@@ -10,7 +10,7 @@ env:
   VERSION: "v0.7.18"
   UI_VERSION: "v0.7.11"
   RUNTIME_IMG: ghcr.io/${{ github.repository_owner }}/gpustack
-  RUNTIME_TAG: "cuda13.0.3-vllm0.26.0-omni0.26.0-llamacppb13146"
+  RUNTIME_TAG: "cuda13.0.3-vllm0.26.0-omni0.26.0-llamacppb13146mixb2e591c"
   WINDSTACK_IMAGE: registry.cn-qingdao.aliyuncs.com/wod/windstack
 
 jobs:

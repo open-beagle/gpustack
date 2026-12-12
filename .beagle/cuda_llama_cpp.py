@@ -20,7 +20,7 @@ def read_lock(path):
         if line.strip() and not line.lstrip().startswith("#")
     )
     for key, pattern in {
-        "LLAMA_CPP_VERSION": r"b\d+",
+        "LLAMA_CPP_VERSION": r"b\d+(?:-[A-Za-z0-9._-]+)?",
         "LLAMA_CPP_COMMIT": r"[0-9a-f]{40}",
         "LLAMA_CPP_SHA256": r"[0-9a-f]{64}",
     }.items():

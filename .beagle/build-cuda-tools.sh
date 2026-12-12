@@ -9,9 +9,47 @@ trap 'rm -rf "${BUILD_ROOT}"' EXIT
 
 # 按锁定版本重建，避免远端最新标签变化导致源码与缓存名称不一致。
 . "${LOCK_FILE}"
-[[ "${LLAMA_CPP_VERSION}" =~ ^b[0-9]+$ ]]
+[[ "${LLAMA_CPP_VERSION}" =~ ^b[0-9]+(-[A-Za-z0-9._-]+)?$ ]]
 [[ "${LLAMA_CPP_COMMIT}" =~ ^[0-9a-f]{40}$ ]]
 test "${LLAMA_CPP_PACKAGE}" = "llama-cpp-cuda-${CUDA_VERSION}-${LLAMA_CPP_VERSION}-linux-x64"
+
+if [[ "${LLAMA_CPP_VERSION}" == *-mix-* ]]; then
+    # 使用带 MXFP8/Engram 支持的增强版构建；它仍是通用 llama.cpp
+    # 运行时，可加载普通 GGUF，不应在产品层标记为模型专用程序。
+    RELEASE_ASSET="app-${LLAMA_CPP_VERSION}-linux-x64-cuda13-portable.tar.gz"
+    RELEASE_URL="https://github.com/unslothai/llama.cpp/releases/download/${LLAMA_CPP_VERSION}/${RELEASE_ASSET}"
+    mkdir -p "${DIST_DIR}"
+    curl -fL --retry 3 --connect-timeout 30 "${RELEASE_URL}" -o "${BUILD_ROOT}/unsloth.tar.gz"
+    mkdir -p "${BUILD_ROOT}/unsloth"
+    tar -xzf "${BUILD_ROOT}/unsloth.tar.gz" -C "${BUILD_ROOT}/unsloth"
+    PACKAGE_ROOT="${BUILD_ROOT}/${LLAMA_CPP_PACKAGE}"
+    mkdir -p "${PACKAGE_ROOT}"
+    for file in llama-server llama-cli ggml-rpc-server; do
+        install -m 0755 "${BUILD_ROOT}/unsloth/${file}" "${PACKAGE_ROOT}/${file}"
+    done
+    find "${BUILD_ROOT}/unsloth" -maxdepth 1 \
+        \( -type f -o -type l \) \
+        \( -name 'lib*.so' -o -name 'lib*.so.*' \) -exec cp -a {} "${PACKAGE_ROOT}/" \;
+    export LLAMA_CPP_VERSION LLAMA_CPP_COMMIT CUDA_VERSION CUDA_ARCHITECTURES PACKAGE_ROOT
+    python3 - <<'PY'
+import json
+import os
+from pathlib import Path
+keys = ('LLAMA_CPP_VERSION', 'LLAMA_CPP_COMMIT', 'CUDA_VERSION', 'CUDA_ARCHITECTURES')
+(Path(os.environ['PACKAGE_ROOT']) / 'build-info.json').write_text(
+    json.dumps({key: os.environ[key] for key in keys}, indent=2) + '\n'
+)
+PY
+    tar -czf "${DIST_DIR}/llama.cpp.tar.gz" -C "${PACKAGE_ROOT}" .
+    LOCK_TMP="$(mktemp "${LOCK_FILE}.XXXXXX")"
+    sed '/^LLAMA_CPP_SHA256=/d' "${LOCK_FILE}" > "${LOCK_TMP}"
+    printf 'LLAMA_CPP_SHA256=%s\n' "$(sha256sum "${DIST_DIR}/llama.cpp.tar.gz" | awk '{print $1}')" >> "${LOCK_TMP}"
+    python3 /workspace/.beagle/cuda_llama_cpp.py validate "${DIST_DIR}/llama.cpp.tar.gz" "${LOCK_TMP}"
+    chmod a+r "${DIST_DIR}/llama.cpp.tar.gz" "${LOCK_TMP}"
+    mv -f "${LOCK_TMP}" "${LOCK_FILE}"
+    cat "${LOCK_FILE}"
+    exit 0
+fi
 
 sed -i \
     -e 's|http://archive.ubuntu.com/ubuntu|https://mirrors.aliyun.com/ubuntu|g' \

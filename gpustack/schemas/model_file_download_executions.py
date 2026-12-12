@@ -12,6 +12,7 @@ from gpustack.schemas.common import PaginatedList, UTCDateTime
 class ModelFileDownloadExecutionStateEnum(str, Enum):
     PENDING = "pending"
     RUNNING = "running"
+    PAUSED = "paused"
     READY = "ready"
     ERROR = "error"
     CANCELED = "canceled"
