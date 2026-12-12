@@ -19,6 +19,7 @@ from gpustack.schemas.models import (
     get_gguf_runtime,
 )
 from gpustack.utils.convert import parse_duration, safe_int
+from gpustack.utils.command import find_parameter
 from gpustack.utils.hub import (
     filter_filename,
     list_repo,
