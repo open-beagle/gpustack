@@ -117,14 +117,14 @@ RUN set -eux; \
     rm -f /tmp/llama.cpp.tar.gz /tmp/llama.cpp.lock \
       /tmp/llama-box.tar.gz /tmp/llama-box.lock
 
-ARG PYPI_MIRROR=https://pypi.org/simple/
+ARG VLLM_WHEELHOUSE=https://cache.ali.wodcloud.com/vscode/gpustack/vllm/cu132/0.35.0/index.html
 
 # 安装稳定运行时依赖层。只有 CUDA/Python/vLLM/vLLM-Omni/transformers 等底层版本变化时才需要重打该基础镜像。
 COPY ./dist/requirements-vllm.txt /tmp/requirements-vllm.txt
 COPY ./.beagle/prepare_cuda_base.py /tmp/prepare_cuda_base.py
-RUN python3 -m pip install -i ${PYPI_MIRROR} --upgrade pip && \
-    python3 -m pip install -i ${PYPI_MIRROR} --no-cache-dir --upgrade 'pipx==1.7.1' 'argcomplete>=1.9.4' && \
-    python3 -m pip install -i ${PYPI_MIRROR} --no-cache-dir --default-timeout=12000 -r /tmp/requirements-vllm.txt && \
+RUN python3 -m pip install --no-cache-dir --upgrade 'pipx==1.7.1' 'argcomplete>=1.9.4' && \
+    python3 -m pip install --no-cache-dir --default-timeout=12000 \
+      --no-index --find-links=${VLLM_WHEELHOUSE} -r /tmp/requirements-vllm.txt && \
     command -v vllm && \
     command -v vllm-omni && \
     nvcc --version | grep -F 'release 13.0' && \
