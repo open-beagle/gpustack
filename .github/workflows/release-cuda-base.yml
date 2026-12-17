@@ -16,8 +16,8 @@ env:
   CUDA_VERSION: "13.0.3"
   CUDA_ARCHITECTURES: "75;80;86;89;90;100;120"
   RUNTIME_IMG: ghcr.io/${{ github.repository_owner }}/gpustack
-  SOURCE_RUNTIME_TAG: "cuda13.0.3-vllm0.26.0-omni0.26.0"
-  RUNTIME_TAG: "cuda13.0.3-vllm0.26.0-omni0.26.0-llamacppb13146mixb2e591c"
+  SOURCE_RUNTIME_TAG: "cuda13.0.3-vllm0.35.0-omni0.35.0rc1"
+  RUNTIME_TAG: "cuda13.0.3-vllm0.35.0-omni0.35.0rc1-llamacppb13146mixb2e591c"
   BASE_IMG: nvidia/cuda:13.0.3-runtime-ubuntu24.04
   LLAMA_BUILD_IMG: nvidia/cuda:13.0.3-devel-ubuntu24.04
 
@@ -41,7 +41,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.10"
+          python-version: "3.12"
 
       - name: Build Python package
         if: ${{ inputs.rebuild_runtime == true }}
@@ -117,6 +117,7 @@ jobs:
             BASE=${{ inputs.rebuild_runtime == true && env.BASE_IMG || format('{0}:{1}', env.RUNTIME_IMG, env.SOURCE_RUNTIME_TAG) }}
             VERSION=${{ env.RUNTIME_TAG }}
             CUDA_VERSION=${{ env.CUDA_VERSION }}
+            VLLM_WHEELHOUSE=https://cache.ali.wodcloud.com/vscode/gpustack/vllm/cu132/0.35.0/index.html
 
       - name: Image build success
         run: echo "${{ env.RUNTIME_IMG }}:${{ env.RUNTIME_TAG }} built and pushed successfully."

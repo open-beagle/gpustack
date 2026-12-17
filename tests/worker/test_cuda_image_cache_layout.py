@@ -13,7 +13,8 @@ from gpustack.worker.tools_manager import (
 CUDA_VERSION = "13.0.3"
 GPUSTACK_VERSION = "0.7.18"
 UI_VERSION = "0.7.11"
-VLLM_VERSION = "0.26.0"
+VLLM_VERSION = "0.35.0"
+VLLM_OMNI_VERSION = "0.35.0rc1"
 
 
 def _read(path: str) -> str:
@@ -38,10 +39,10 @@ def test_cuda_release_versions_are_kept_in_sync():
 
     assert f'version = "{GPUSTACK_VERSION}"' in pyproject
     assert _toml_version(pyproject, "vllm") == VLLM_VERSION
-    assert _toml_version(pyproject, "vllm-omni") == VLLM_VERSION
+    assert _toml_version(pyproject, "vllm-omni") == VLLM_OMNI_VERSION
     assert 'transformers = ">=5.6.0"' in pyproject
 
-    runtime_tag = f"cuda{CUDA_VERSION}-vllm{VLLM_VERSION}-omni{VLLM_VERSION}-llamacppb13146"
+    runtime_tag = f"cuda{CUDA_VERSION}-vllm{VLLM_VERSION}-omni{VLLM_OMNI_VERSION}-llamacppb13146"
     assert f'RUNTIME_TAG: "{runtime_tag}"' in base_workflow
     assert f'RUNTIME_TAG: "{runtime_tag}"' in release_workflow
     assert f"gpustack:{runtime_tag}" in app_dockerfile
@@ -289,9 +290,9 @@ def test_llama_cpp_package_targets_cuda_13():
 def test_cuda_base_has_no_transformers_monkey_patch():
     prepare_script = _read(".beagle/prepare_cuda_base.py")
 
-    assert '"torch": "2.11.0"' in prepare_script
-    assert '"vllm": "0.26.0"' in prepare_script
-    assert '"vllm-omni": "0.26.0"' in prepare_script
-    assert 'torch.version.cuda != "13.0"' in prepare_script
+    assert '"torch": "2.14.0+cu132"' in prepare_script
+    assert '"vllm": "0.35.0"' in prepare_script
+    assert '"vllm-omni": "0.35.0rc1"' in prepare_script
+    assert 'torch.version.cuda != "13.2"' in prepare_script
     assert "patch_transformers" not in prepare_script
     assert "received_keys" not in prepare_script

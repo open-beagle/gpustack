@@ -1,4 +1,4 @@
-ARG BASE=ghcr.io/open-beagle/gpustack:cuda13.0.3-vllm0.26.0-omni0.26.0-llamacppb13146mixb2e591c
+ARG BASE=ghcr.io/open-beagle/gpustack:cuda13.0.3-vllm0.35.0-omni0.35.0rc1-llamacppb13146mixb2e591c
 
 FROM $BASE
 
@@ -15,10 +15,7 @@ RUN cmp /tmp/expected-llama.cpp.lock /opt/gpustack/third_party/bin/llama.cpp.loc
 
 # 安装 GPUStack 应用层。底层运行时依赖已内置在 CUDA runtime 镜像中。
 COPY ./dist/*.whl /tmp/
-COPY ./dist/requirements-vllm.txt /tmp/requirements-vllm.txt
-RUN python3 -m pip install --no-cache-dir --default-timeout=12000 \
-        -r /tmp/requirements-vllm.txt && \
-    WHEEL_PACKAGE="$(ls /tmp/*.whl)" && \
+RUN WHEEL_PACKAGE="$(ls /tmp/*.whl)" && \
     pip3 install --no-cache-dir --no-deps --force-reinstall "${WHEEL_PACKAGE}" && \
     python3 -m pip check && \
     python3 -c "import modelscope_hub" && \

@@ -1,4 +1,4 @@
-ARG BASE=ghcr.io/open-beagle/gpustack:cuda13.0.3-vllm0.26.0-omni0.26.0
+ARG BASE=ghcr.io/open-beagle/gpustack:cuda13.0.3-vllm0.35.0-omni0.35.0rc1
 FROM $BASE
 
 # 仅更新引擎，复用现有 CUDA、vLLM 和 llama-box 层。

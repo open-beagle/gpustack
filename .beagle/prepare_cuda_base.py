@@ -10,9 +10,9 @@ from packaging.version import Version
 
 
 EXPECTED_DISTRIBUTIONS = {
-    "torch": "2.11.0",
-    "vllm": "0.26.0",
-    "vllm-omni": "0.26.0",
+    "torch": "2.14.0+cu132",
+    "vllm": "0.35.0",
+    "vllm-omni": "0.35.0rc1",
 }
 
 
@@ -40,9 +40,9 @@ def validate_distribution_versions() -> None:
 def validate_cuda_runtime() -> None:
     import torch
 
-    if torch.version.cuda != "13.0":
+    if torch.version.cuda != "13.2":
         raise RuntimeError(
-            f"PyTorch CUDA 13.0 runtime is required, found {torch.version.cuda}"
+            f"PyTorch CUDA 13.2 runtime is required, found {torch.version.cuda}"
         )
     print(f"PyTorch CUDA {torch.version.cuda}")
 
