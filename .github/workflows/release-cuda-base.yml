@@ -38,13 +38,35 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      - name: 登录 GitHub 容器镜像仓库
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 检查运行时基础镜像
+        id: runtime
+        env:
+          REBUILD_RUNTIME_INPUT: ${{ inputs.rebuild_runtime }}
+        run: |
+          if [ "${REBUILD_RUNTIME_INPUT}" = "true" ]; then
+            rebuild_runtime=true
+          elif docker manifest inspect "${RUNTIME_IMG}:${SOURCE_RUNTIME_TAG}" >/dev/null 2>&1; then
+            rebuild_runtime=false
+          else
+            echo "源运行时镜像标签不存在，将执行完整构建。"
+            rebuild_runtime=true
+          fi
+          echo "rebuild_runtime=${rebuild_runtime}" >> "${GITHUB_OUTPUT}"
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
       - name: Build Python package
-        if: ${{ inputs.rebuild_runtime == true }}
+        if: ${{ steps.runtime.outputs.rebuild_runtime == 'true' }}
         env:
           VERSION: "v0.7.18"
           UI_VERSION: "v0.7.11"
@@ -54,7 +76,7 @@ jobs:
         run: bash .beagle/download-cuda-llama-cpp.sh
 
       - name: Prepare CUDA llama-box package
-        if: ${{ inputs.rebuild_runtime == true }}
+        if: ${{ steps.runtime.outputs.rebuild_runtime == 'true' }}
         run: |
           . .beagle/llama-box.lock
           cache_hit=false
@@ -94,18 +116,11 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Login to GitHub Container Registry
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
       - name: Build and push CUDA runtime base
         uses: docker/build-push-action@v5
         with:
           context: .
-          file: ${{ inputs.rebuild_runtime == true && '.beagle/cuda-base.dockerfile' || '.beagle/cuda-llama-base.dockerfile' }}
+          file: ${{ steps.runtime.outputs.rebuild_runtime == 'true' && '.beagle/cuda-base.dockerfile' || '.beagle/cuda-llama-base.dockerfile' }}
           platforms: linux/amd64
           push: true
           provenance: false
@@ -114,10 +129,17 @@ jobs:
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
           build-args: |
-            BASE=${{ inputs.rebuild_runtime == true && env.BASE_IMG || format('{0}:{1}', env.RUNTIME_IMG, env.SOURCE_RUNTIME_TAG) }}
+            BASE=${{ steps.runtime.outputs.rebuild_runtime == 'true' && env.BASE_IMG || format('{0}:{1}', env.RUNTIME_IMG, env.SOURCE_RUNTIME_TAG) }}
             VERSION=${{ env.RUNTIME_TAG }}
             CUDA_VERSION=${{ env.CUDA_VERSION }}
             VLLM_WHEELHOUSE=https://cache.ali.wodcloud.com/vscode/gpustack/vllm/cu132/0.35.0/index.html
+
+      - name: 发布源运行时镜像标签
+        if: ${{ steps.runtime.outputs.rebuild_runtime == 'true' }}
+        run: |
+          docker buildx imagetools create \
+            --tag "${RUNTIME_IMG}:${SOURCE_RUNTIME_TAG}" \
+            "${RUNTIME_IMG}:${RUNTIME_TAG}"
 
       - name: Image build success
         run: echo "${{ env.RUNTIME_IMG }}:${{ env.RUNTIME_TAG }} built and pushed successfully."
