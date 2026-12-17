@@ -10,7 +10,7 @@ env:
   VERSION: "v0.7.18"
   UI_VERSION: "v0.7.11"
   RUNTIME_IMG: ghcr.io/${{ github.repository_owner }}/gpustack
-  RUNTIME_TAG: "cuda13.0.3-vllm0.26.0-omni0.26.0-llamacppb13146mixb2e591c"
+  RUNTIME_TAG: "cuda13.0.3-vllm0.35.0-omni0.35.0rc1-llamacppb13146mixb2e591c"
   WINDSTACK_IMAGE: registry.cn-qingdao.aliyuncs.com/wod/windstack
 
 jobs:
@@ -33,7 +33,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.10"
+          python-version: "3.12"
 
       - name: Build Python package
         env:

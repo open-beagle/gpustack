@@ -28,7 +28,7 @@ colorama = "^0.4.6"
 psutil = "^7.0.0"
 requests = "^2.32.3"
 huggingface-hub = ">=0.32.0"
-attrs = "^24.2.0"
+attrs = ">=25.1.0,<27.0.0"
 aiosqlite = ">=0.22.1,<0.23.0"
 sqlalchemy = {extras = ["asyncio"], version = "^2.0.38"}
 pyjwt = "^2.8.0"
@@ -41,19 +41,19 @@ httpx = {extras = ["socks"], version = ">=0.27.0"}
 alembic = "^1.13.2"
 importlib-resources = "^6.4.0"
 pytest-asyncio = "^0.23.7"
-truststore = "^0.9.1"
+truststore = ">=0.10.0,<0.11.0"
 cryptography = "^43.0.0"
 tzdata = "^2024.1"
 modelscope = ">=1.28,<1.38"
 ray = {version = "2.48.0", extras = ["default"]}
-vllm = {version = "0.26.0", optional = true}
-vllm-omni = {version = "0.26.0", optional = true}
+vllm = {version = "0.35.0", optional = true, python = ">=3.11,<3.13"}
+vllm-omni = {version = "0.35.0rc1", optional = true, python = ">=3.11,<3.13"}
 mistral_common = {version = "^1.4.3", optional = true, extras = ["opencv"]}
 uvicorn = "^0.32.0"
 transformers = ">=5.6.0"
 fastapi-cdn-host = "^0.8.0"
 wmi = { version="^1.5.1", markers = "platform_system == 'Windows'" }
-pywin32 = { version="^308", markers = "platform_system == 'Windows'" }
+pywin32 = { version="^311", markers = "platform_system == 'Windows'" }
 packaging = "^24.1"
 psycopg2-binary = "^2.9.10"
 # vox-box: removed from direct dependencies due to aiohttp conflict with vllm.
