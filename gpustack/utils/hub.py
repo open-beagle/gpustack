@@ -427,6 +427,18 @@ def get_pretrained_config(model: Model, **kwargs):
 # https://github.com/vllm-project/vllm/blob/v0.7.3/vllm/config.py#L2453
 def get_max_model_len(pretrained_config) -> int:  # noqa: C901
     """Get the model's maximum length."""
+    def config_value(config, key):
+        if isinstance(config, dict):
+            return config.get(key)
+        return getattr(config, key, None)
+
+    text_config = config_value(pretrained_config, "text_config")
+    if (
+        text_config is not None
+        and config_value(text_config, "num_attention_heads") is not None
+    ):
+        pretrained_config = text_config
+
     derived_max_model_len = float("inf")
     possible_keys = [
         # OPT
@@ -449,7 +461,7 @@ def get_max_model_len(pretrained_config) -> int:  # noqa: C901
     # Choose the smallest "max_length" from the possible keys.
     max_len_key = None
     for key in possible_keys:
-        max_len = getattr(pretrained_config, key, None)
+        max_len = config_value(pretrained_config, key)
         if max_len is not None:
             max_len_key = key if max_len < derived_max_model_len else max_len_key
             derived_max_model_len = min(derived_max_model_len, max_len)
@@ -467,7 +479,7 @@ def get_max_model_len(pretrained_config) -> int:  # noqa: C901
         )
         derived_max_model_len = default_max_len
 
-    rope_scaling = getattr(pretrained_config, "rope_scaling", None)
+    rope_scaling = config_value(pretrained_config, "rope_scaling")
     if rope_scaling is not None:
         if "type" in rope_scaling:
             rope_type = rope_scaling["type"]

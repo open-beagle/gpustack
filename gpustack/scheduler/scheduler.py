@@ -974,6 +974,15 @@ async def evaluate_pretrained_config(model: Model, raise_raw: bool = False) -> b
                 model.categories = model.categories or [CategoryEnum.LLM]
                 return True
 
+            if is_unrecognized_model_type_error(e):
+                logger.warning(
+                    "Transformers 无法识别模型 %s 的架构，将按通用 LLM 分类，"
+                    "并由推理后端验证运行时兼容性：%s",
+                    model.name or model.readable_source,
+                    e,
+                )
+                return set_model_categories(model, CategoryEnum.LLM)
+
             if raise_raw:
                 raise
 
@@ -1059,6 +1068,15 @@ def simplify_auto_config_value_error(e: ValueError) -> ValueError:
             "The model contains custom code that must be executed to load correctly. If you trust the source, please pass the backend parameter `--trust-remote-code` to allow custom code to be run."
         )
     return ValueError("Not a supported model.")
+
+
+def is_unrecognized_model_type_error(error: ValueError) -> bool:
+    message = str(error).lower()
+    return (
+        "does not recognize this architecture" in message
+        or "unknown model type" in message
+        or ("model type" in message and "not recognized" in message)
+    )
 
 
 def set_model_categories(model: Model, model_type: CategoryEnum) -> bool:

@@ -19,6 +19,7 @@ from gpustack.utils.command import (
 )
 from gpustack.utils.envs import sanitize_env
 from gpustack.worker.backends.base import InferenceServer
+from gpustack.worker.backends.vllm import configure_vllm_cache
 from gpustack.worker.backends.vllm_omni_args import (
     build_vllm_omni_arguments,
     detect_model_type,
@@ -57,6 +58,7 @@ class VLLMOmniServer(InferenceServer):
 
             env = os.environ.copy()
             env = self.get_inference_running_env(env)
+            configure_vllm_cache(env, self._config.cache_dir)
 
             # Log environment variables for debugging
             if logger.isEnabledFor(logging.DEBUG):

@@ -7,6 +7,7 @@ from typing import Dict, List, Optional
 from gpustack.schemas.models import ModelInstance, ModelInstanceStateEnum
 from gpustack.schemas.workers import VendorEnum
 from gpustack.utils.command import (
+    find_bool_parameter,
     find_parameter,
     get_versioned_command,
     get_command_path,
@@ -38,7 +39,14 @@ class VLLMServer(InferenceServer):
             ]
 
             derived_max_model_len = self._derive_max_model_len()
-            if derived_max_model_len and derived_max_model_len > 8192:
+            user_set_max_model_len = find_bool_parameter(
+                self._model.backend_parameters, ["max-model-len"]
+            )
+            if (
+                not user_set_max_model_len
+                and derived_max_model_len
+                and derived_max_model_len > 8192
+            ):
                 arguments.extend(["--max-model-len", "8192"])
 
             auto_parallelism_arguments = get_auto_parallelism_arguments(
@@ -82,6 +90,17 @@ class VLLMServer(InferenceServer):
             env = os.environ.copy()
             self.set_vllm_distributed_env(env)
             env = self.get_inference_running_env(env)
+            configure_vllm_cache(env, self._config.cache_dir)
+            gpu_count = len(self._model_instance.gpu_indexes or [])
+            distributed_servers = self._model_instance.distributed_servers
+            if distributed_servers and distributed_servers.subordinate_workers:
+                gpu_count += sum(
+                    len(worker.gpu_indexes or [])
+                    for worker in distributed_servers.subordinate_workers
+                )
+            if gpu_count >= 8:
+                # vLLM 0.35 在 8 卡及以上拓扑中会禁用此后端。
+                env.setdefault("VLLM_ALLREDUCE_USE_FLASHINFER", "0")
             env_view = None
             if logger.isEnabledFor(logging.DEBUG):
                 env_view = sanitize_env(env)
@@ -175,7 +194,25 @@ class VLLMServer(InferenceServer):
             pretrained_or_hf_text_config = get_hf_text_config(pretrained_config)
             return get_max_model_len(pretrained_or_hf_text_config)
         except Exception as e:
-            logger.error(f"Failed to derive max model length: {e}")
+            config_path = os.path.join(self._model_path, "config.json")
+            try:
+                with open(config_path, encoding="utf-8") as config_file:
+                    model_config = json.load(config_file)
+                max_model_len = get_max_model_len(model_config)
+                logger.warning(
+                    "Transformers 无法解析模型配置，已从 config.json 读取"
+                    "上下文长度上限 %s：%s",
+                    max_model_len,
+                    e,
+                )
+                return max_model_len
+            except Exception as fallback_error:
+                logger.warning(
+                    "无法从 Transformers 配置（%s）或原始 config.json（%s）"
+                    "读取上下文长度上限",
+                    e,
+                    fallback_error,
+                )
 
         return None
 
@@ -233,3 +270,26 @@ def is_distributed_vllm(model_instance: ModelInstance) -> bool:
         model_instance.distributed_servers
         and model_instance.distributed_servers.subordinate_workers
     )
+
+
+def configure_vllm_cache(env: Dict[str, str], cache_dir: Optional[str]) -> None:
+    """将 vLLM 和编译器缓存持久化到模型缓存目录。"""
+    if not cache_dir:
+        logger.warning("GPUStack 未配置缓存目录，vLLM 将使用默认编译缓存位置")
+        return
+
+    cache_root = os.path.join(cache_dir, "vllm")
+    cache_paths = {
+        "VLLM_CACHE_ROOT": cache_root,
+        "TRITON_CACHE_DIR": os.path.join(cache_root, "triton"),
+        "TORCHINDUCTOR_CACHE_DIR": os.path.join(cache_root, "torchinductor"),
+    }
+    for name, default_path in cache_paths.items():
+        if name in env:
+            continue
+        try:
+            os.makedirs(default_path, exist_ok=True)
+        except OSError as e:
+            logger.warning("无法创建编译缓存目录 %s：%s", default_path, e)
+            continue
+        env[name] = default_path
